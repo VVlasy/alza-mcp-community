@@ -12,7 +12,7 @@ COPY tsconfig.json ./
 COPY src ./src
 RUN npm run build && npm prune --omit=dev --no-audit --no-fund
 
-FROM mcr.microsoft.com/playwright:v1.59.1-noble
+FROM mcr.microsoft.com/playwright:v1.66.0-noble
 WORKDIR /app/src
 ENV NODE_ENV=production
 COPY --from=build /app/src/package.json ./package.json
