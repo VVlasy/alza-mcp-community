@@ -1,12 +1,15 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { z, ZodError } from "zod";
+import { UserError, assertNotRejected } from "../infra/errors.js";
 import type { MobileApi, OAuthStart } from "../infra/mobile-api.js";
-import type { AppActionFilePart, AppActionValue, ServerAppAction } from "../infra/app-action.js";
+import { APP_ACTION_ROUTE_POLICIES, type AppActionFilePart, type AppActionRoutePolicy, type AppActionValue, type ServerAppAction } from "../infra/app-action.js";
+import { WATCHDOG_ID_RE, parseWatchdogDialog, parseWatchdogList, type WatchdogEntry } from "./watchdog.js";
 
 /** Every guarded mutation accepted by `prepare_mutation` (and the typed tools). */
 export const MUTATION_ACTIONS = [
   // low-risk whitelisted writes (executed via mutate_list)
   "create", "rename", "delete", "add", "remove", "move", "set_country", "set_isic",
-  "add_gift", "add_order_service", "set_watchdog", "send_feedback", "submit_discussion", "rate_discussion",
+  "add_gift", "add_order_service", "send_feedback", "submit_discussion", "rate_discussion",
   "coupon_add", "coupon_remove", "basket_update", "basket_unlock",
   // high-impact writes (executed via the typed tools)
   "after_order_payment", "register", "address_create", "address_edit", "address_delete",
@@ -19,14 +22,72 @@ export const MUTATION_ACTIONS = [
   // account credential/identity mutations (A14–A18, 2026-09-22): static routes
   // probed live; one-time token each; delete_account is irreversible.
   "change_password", "two_factor_set", "phone_change", "email_change", "delete_account",
+  // native price/stock watchdog (B9/B9b, live-verified 2026-10-06): typed tools
+  "watchdog_set", "watchdog_delete",
 ] as const;
+
+/** How long a `prepare_mutation` / `checkout_preview` token stays valid. */
+export const MUTATION_TOKEN_TTL_MS = 5 * 60 * 1000;
+
+/** Defaults the typed tools' input schemas fill in when an argument is omitted.
+ * They are merged into both the prepared and the presented payload before
+ * hashing, so leaving a defaulted argument out of `prepare_mutation` still
+ * matches the call (kept in sync with the tool schemas by a test). */
+export const MUTATION_PAYLOAD_DEFAULTS: Readonly<Partial<Record<string, Readonly<Record<string, unknown>>>>> = {
+  cancel_order: { reason: 0 },
+  web_place_order: { register_user: false, country_id: 0, quotation: false },
+  web_after_order_payment: { invoice_id: "0" },
+  watchdog_set: { track_stock: true },
+};
+
+/** Stable JSON: object keys sorted, `undefined` members dropped, recursively. */
+function canonicalJson(value: unknown): string {
+  if (value === undefined) return "null";
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+}
+
+/** SHA-256 over the action and the canonical payload (with the action's schema defaults). */
+export function mutationPayloadHash(action: string, payload: Record<string, unknown>): string {
+  const merged: Record<string, unknown> = { ...(MUTATION_PAYLOAD_DEFAULTS[action] ?? {}) };
+  for (const [k, v] of Object.entries(payload)) if (v !== undefined) merged[k] = v;
+  return createHash("sha256").update(action).update("\0").update(canonicalJson(merged)).digest("hex");
+}
+
+function tokensEqual(a: string, b: string): boolean {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+}
+
+/** Credential/identity mutations that confirm `user_id` against a fresh
+ * `user_data` read and refuse when the signed-in user id cannot be confirmed. */
+type IdentityCheckedMutation = "change_password" | "email_change" | "phone_change" | "delete_account" | "two_factor_set";
+
+/** Positive numeric `user_id` of a getUserData envelope; undefined otherwise
+ * (anonymous visitor `-1`, missing, malformed). */
+function sessionUserIdFrom(env: unknown): string | undefined {
+  if (!env || typeof env !== "object" || Array.isArray(env)) return undefined;
+  const raw = (env as Record<string, unknown>).user_id;
+  const s = typeof raw === "number" && Number.isSafeInteger(raw) ? String(raw) : typeof raw === "string" ? raw.trim() : "";
+  return /^[1-9]\d{0,15}$/.test(s) ? s : undefined;
+}
 
 const WHITELISTED_MUTATIONS = new Set<string>([
   "create", "rename", "delete", "add", "remove", "move", "set_country", "set_isic",
-  "add_gift", "add_order_service", "set_watchdog", "send_feedback", "submit_discussion", "rate_discussion",
+  "add_gift", "add_order_service", "send_feedback", "submit_discussion", "rate_discussion",
   "coupon_add", "coupon_remove", "basket_update", "basket_unlock",
   "gdpr_export",
 ]);
+
+/** Hosts and route families for the plain-link reads added for issue #72. */
+const USER_LINK_HOSTS = new Set(["www.alza.cz", "m.alza.cz", "webapi.alza.cz"]);
+const WARRANTY_CLAIMS_PATH = /^\/api\/users\/\d{1,16}\/v1\/warrantyClaims(?:\/[\w-]+)*\/?$/;
+const SUBSCRIPTION_PATH = /^\/api\/users\/\d{1,16}\/v1\/subscription\/?$/;
 
 const ADDRESS_TYPES = new Set(["HOME", "WORK", "OTHER"]);
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -34,7 +95,7 @@ const ZIP_RE = /^[\dA-Za-z -]{3,12}$/;
 
 function requireString(payload: Record<string, unknown>, field: string, max = 200): string {
   const value = payload[field];
-  if (typeof value !== "string" || value.length === 0 || value.length > max) throw new Error(`${field} must be a non-empty string (max ${max})`);
+  if (typeof value !== "string" || value.length === 0 || value.length > max) throw new UserError(`${field} must be a non-empty string (max ${max})`);
   return value;
 }
 /** Numeric Alza user id (1-16 digits) — the path segment of the userAccount/
@@ -42,7 +103,7 @@ function requireString(payload: Record<string, unknown>, field: string, max = 20
  * `user_id` field of the `user_data` read) — never free-form. */
 function requireUserId(value: unknown): string {
   const s = String(value ?? "").trim();
-  if (!/^\d{1,16}$/.test(s)) throw new Error("user_id must be the numeric Alza user id (take it from the user_data read, e.g. 100000001)");
+  if (!/^\d{1,16}$/.test(s)) throw new UserError("user_id must be the numeric Alza user id (take it from the user_data read, e.g. 100000001)");
   return s;
 }
 function optionalString(payload: Record<string, unknown>, field: string, max = 200): string | undefined {
@@ -51,7 +112,7 @@ function optionalString(payload: Record<string, unknown>, field: string, max = 2
 }
 function requireInt(payload: Record<string, unknown>, field: string): number {
   const value = payload[field];
-  if (typeof value !== "number" || !Number.isInteger(value)) throw new Error(`${field} must be an integer`);
+  if (typeof value !== "number" || !Number.isInteger(value)) throw new UserError(`${field} must be an integer`);
   return value;
 }
 function optionalInt(payload: Record<string, unknown>, field: string): number | undefined {
@@ -59,11 +120,11 @@ function optionalInt(payload: Record<string, unknown>, field: string): number | 
   return requireInt(payload, field);
 }
 function validateTypedValues(values: Array<{ name?: unknown; value?: unknown; kind?: unknown }>, limit = 20): AppActionValue[] {
-  if (values.length > limit) throw new Error(`values must contain at most ${limit} entries`);
+  if (values.length > limit) throw new UserError(`values must contain at most ${limit} entries`);
   return values.map((v) => {
-    if (!v || typeof v.name !== "string" || !v.name || v.name.length > 64) throw new Error("value names must be non-empty strings (max 64)");
+    if (!v || typeof v.name !== "string" || !v.name || v.name.length > 64) throw new UserError("value names must be non-empty strings (max 64)");
     const kind = v.kind === undefined ? undefined : String(v.kind);
-    if (kind !== undefined && !["text", "integer", "boolean", "decimal", "text-array", "integer-array"].includes(kind)) throw new Error(`unsupported value kind: ${kind}`);
+    if (kind !== undefined && !["text", "integer", "boolean", "decimal", "text-array", "integer-array"].includes(kind)) throw new UserError(`unsupported value kind: ${kind}`);
     return { name: v.name, value: v.value, kind: kind as AppActionValue["kind"] };
   });
 }
@@ -72,66 +133,66 @@ function validateAddressPayload(payload: Record<string, unknown>): void {
   requireString(payload, "street", 100);
   requireString(payload, "city", 100);
   const zip = requireString(payload, "zip_code", 10);
-  if (!ZIP_RE.test(zip)) throw new Error("zip_code must be 3-12 alphanumeric characters, spaces, or dashes");
+  if (!ZIP_RE.test(zip)) throw new UserError("zip_code must be 3-12 alphanumeric characters, spaces, or dashes");
   const addressType = optionalString(payload, "address_type", 8);
-  if (addressType && !ADDRESS_TYPES.has(addressType)) throw new Error(`address_type must be one of HOME, WORK, OTHER (got ${addressType})`);
+  if (addressType && !ADDRESS_TYPES.has(addressType)) throw new UserError(`address_type must be one of HOME, WORK, OTHER (got ${addressType})`);
   const email = optionalString(payload, "email", 100);
-  if (email && !EMAIL_RE.test(email)) throw new Error("email is not a valid email address");
+  if (email && !EMAIL_RE.test(email)) throw new UserError("email is not a valid email address");
   const phone = optionalString(payload, "phone", 20);
-  if (phone && !/^[\d+()\s-]{6,20}$/.test(phone)) throw new Error("phone must be 6-20 characters (digits, +, parens, spaces, dashes)");
+  if (phone && !/^[\d+()\s-]{6,20}$/.test(phone)) throw new UserError("phone must be 6-20 characters (digits, +, parens, spaces, dashes)");
 }
 function validateRegisterPayload(payload: Record<string, unknown>): void {
   const email = requireString(payload, "email", 100);
-  if (!EMAIL_RE.test(email)) throw new Error("email is not a valid email address");
+  if (!EMAIL_RE.test(email)) throw new UserError("email is not a valid email address");
   const phone = requireString(payload, "phone", 20);
-  if (!/^[\d+()\s-]{6,20}$/.test(phone)) throw new Error("phone must be 6-20 characters (digits, +, parens, spaces, dashes)");
+  if (!/^[\d+()\s-]{6,20}$/.test(phone)) throw new UserError("phone must be 6-20 characters (digits, +, parens, spaces, dashes)");
   const pwd = requireString(payload, "pwd", 64);
-  if (pwd.length < 8) throw new Error("pwd must be at least 8 characters");
+  if (pwd.length < 8) throw new UserError("pwd must be at least 8 characters");
   optionalString(payload, "code", 32);
 }
 function validateAfterOrderPaymentPayload(payload: Record<string, unknown>): void {
   requireString(payload, "order_id", 64);
   requireString(payload, "invoice_number", 64);
   const paymentId = requireInt(payload, "payment_id");
-  if (paymentId < 1) throw new Error("payment_id must be a positive integer");
+  if (paymentId < 1) throw new UserError("payment_id must be a positive integer");
   const cardId = optionalInt(payload, "card_id");
-  if (cardId !== undefined && cardId < 1) throw new Error("card_id must be a positive integer");
+  if (cardId !== undefined && cardId < 1) throw new UserError("card_id must be a positive integer");
   optionalString(payload, "device_fingerprint", 128);
 }
 function optionalFloat(payload: Record<string, unknown>, field: string, min: number, max: number): number | undefined {
   if (!(field in payload) || payload[field] === null || payload[field] === undefined) return undefined;
   const value = payload[field];
-  if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`${field} must be a finite number`);
-  if (value < min || value > max) throw new Error(`${field} must be between ${min} and ${max}`);
+  if (typeof value !== "number" || !Number.isFinite(value)) throw new UserError(`${field} must be a finite number`);
+  if (value < min || value > max) throw new UserError(`${field} must be between ${min} and ${max}`);
   return value;
 }
 function optionalPositiveNumber(payload: Record<string, unknown>, field: string): number | undefined {
   if (!(field in payload) || payload[field] === null || payload[field] === undefined) return undefined;
   const value = payload[field];
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error(`${field} must be a non-negative number`);
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new UserError(`${field} must be a non-negative number`);
   return value;
 }
 function validateConsents(payload: Record<string, unknown>, field: string): Array<{ consentId: string; value: boolean }> {
   if (!(field in payload) || payload[field] === undefined || payload[field] === null) return [];
   const list = payload[field];
-  if (!Array.isArray(list) || list.length > 10) throw new Error(`${field} must be an array of at most 10 {consent_id, value} entries`);
+  if (!Array.isArray(list) || list.length > 10) throw new UserError(`${field} must be an array of at most 10 {consent_id, value} entries`);
   return list.map((c, i) => {
-    if (!c || typeof c !== "object") throw new Error(`${field}[${i}] must be an object`);
+    if (!c || typeof c !== "object") throw new UserError(`${field}[${i}] must be an object`);
     const consentId = (c as Record<string, unknown>).consent_id;
     const value = (c as Record<string, unknown>).value;
-    if (typeof consentId !== "string" || consentId.length === 0 || consentId.length > 64) throw new Error(`${field}[${i}].consent_id must be a string (max 64)`);
-    if (typeof value !== "boolean") throw new Error(`${field}[${i}].value must be a boolean`);
+    if (typeof consentId !== "string" || consentId.length === 0 || consentId.length > 64) throw new UserError(`${field}[${i}].consent_id must be a string (max 64)`);
+    if (typeof value !== "boolean") throw new UserError(`${field}[${i}].value must be a boolean`);
     return { consentId, value };
   });
 }
 function validateFileParts(files: Array<Record<string, unknown>>): AppActionFilePart[] {
-  if (files.length === 0 || files.length > 5) throw new Error("files must be an array of 1-5 file parts");
+  if (files.length === 0 || files.length > 5) throw new UserError("files must be an array of 1-5 file parts");
   return files.map((f) => {
     const partName = requireString(f, "part_name", 64);
     const fileName = requireString(f, "file_name", 200);
     const mimeType = optionalString(f, "mime_type", 64) ?? "";
     const dataUrl = requireString(f, "data_url", 14 * 1024 * 1024);
-    if (!/^data:/.test(dataUrl)) throw new Error("data_url must be a base64 data URL");
+    if (!/^data:/.test(dataUrl)) throw new UserError("data_url must be a base64 data URL");
     return { partName, fileName, mimeType, dataUrl };
   });
 }
@@ -148,51 +209,149 @@ function validateListPayload(action: string, payload: Record<string, unknown>): 
     create: ["name"], rename: ["id", "name"], delete: ["id"],
     add: ["productId", "commodityListType"], remove: ["id", "productId"], move: ["id", "productId", "targetId"],
     set_country: ["countryId"], set_isic: ["isic"],
-    add_gift: ["rangeIdsGiftCodes"], set_watchdog: ["commodityId", "email", "isTrackingStock"], send_feedback: ["text", "info"], add_order_service: ["orderItemId", "enabled", "selected"], // orderItemId: live correction 2026-09-10 (server ModelState binds Int32)
+    add_gift: ["rangeIdsGiftCodes"], send_feedback: ["text", "info"], add_order_service: ["orderItemId", "enabled", "selected"], // orderItemId: live correction 2026-09-10 (server ModelState binds Int32)
     submit_discussion: ["commodityId", "msg", "userEmail", "anonymous", "notifications"], rate_discussion: ["postId", "rating"],
     coupon_add: ["coupon"], coupon_remove: ["couponId"], basket_update: ["basket_id"], basket_unlock: [], gdpr_export: ["user_id"], // couponId: live correction 2026-09-10 (delcoupon binds Int32)
   };
   for (const field of required[action] ?? []) {
-    if (!(field in payload) || payload[field] === null || payload[field] === "") throw new Error(`Missing required ${action} payload field: ${field}`);
+    if (!(field in payload) || payload[field] === null || payload[field] === "") throw new UserError(`Missing required ${action} payload field: ${field}`);
   }
   for (const field of ["id", "productId", "commodityListType", "targetId", "orderItemId", "couponId"]) {
-    if (field in payload && (typeof payload[field] !== "number" || !Number.isInteger(payload[field]))) throw new Error(`${field} must be an integer`);
+    if (field in payload && (typeof payload[field] !== "number" || !Number.isInteger(payload[field]))) throw new UserError(`${field} must be an integer`);
   }
-  if (("name" in payload) && typeof payload.name !== "string") throw new Error("name must be a string");
-  if (action === "set_watchdog" && typeof payload.email !== "string") throw new Error("email must be a string");
-  if (action === "send_feedback" && (typeof payload.text !== "string" || typeof payload.info !== "string")) throw new Error("feedback text and info must be strings");
+  if (("name" in payload) && typeof payload.name !== "string") throw new UserError("name must be a string");
+  if (action === "send_feedback" && (typeof payload.text !== "string" || typeof payload.info !== "string")) throw new UserError("feedback text and info must be strings");
+}
+
+/** Required `mobile_read` arguments per operation (issue #79). Missing or
+ * non-numeric values are refused before any request, instead of reaching Alza
+ * as `/api/users//…` or `NaN`. Other (optional) args pass through unchanged. */
+const numberAsString = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? String(v) : v);
+const numericStringAsNumber = (v: unknown) => (typeof v === "string" && v.trim() !== "" ? Number(v) : v);
+/** Zod 4 error map: one message when the value is missing, another when it has the wrong type. */
+const requiredOr = (required: string, invalid: string) => ({ error: (iss: { input?: unknown }) => (iss.input === undefined ? required : invalid) });
+const readUserId = z.preprocess(numberAsString, z.string(requiredOr("user_id is required (the numeric Alza user id from profile/user_data)", "user_id must be the numeric Alza user id from profile/user_data"))
+  .regex(/^\d{1,16}$/, "user_id must be the numeric Alza user id from profile/user_data"));
+const readPositiveInt = (name: string) => z.preprocess(numericStringAsNumber, z.number(requiredOr(`${name} is required`, `${name} must be a positive integer`))
+  .int(`${name} must be a positive integer`).positive(`${name} must be a positive integer`));
+const readText = (name: string, max = 200) => z.preprocess(numberAsString, z.string(requiredOr(`${name} is required`, `${name} must be a string`))
+  .min(1, `${name} must be a non-empty string`).max(max, `${name} must be at most ${max} characters`));
+const readFinite = (name: string) => z.preprocess(numericStringAsNumber, z.number(requiredOr(`${name} is required`, `${name} must be a number`)).finite(`${name} must be a finite number`));
+const READ_REQUIRED_ARGS: Partial<Record<string, z.ZodRawShape>> = {
+  url_info: { url: readText("url", 2000) },
+  legacy_product: { product_id: readPositiveInt("product_id") },
+  router_product: { product_id: readPositiveInt("product_id") },
+  quick_order_summary: { user_id: readUserId, commodity_id: readPositiveInt("commodity_id"), pgrik: readText("pgrik", 64), ucik: readText("ucik", 64) },
+  user_review: { commodity_id: readPositiveInt("commodity_id") },
+  discussion_posts: { commodity_id: readPositiveInt("commodity_id") },
+  premium_trial: { user_id: readUserId },
+  validate_login_name: { email: readText("email", 100) },
+  validate_isic: { card_number: readText("card_number", 64), name: readText("name", 100) },
+  user_navigation: { user_id: readUserId },
+  anonymous_orders: { invoice_number: readText("invoice_number", 64) },
+  anonymous_order: { order_id: readText("order_id", 64) },
+  user_order: { order_id: readText("order_id", 64) },
+  order_part: { order_id: readText("order_id", 64), part_id: readText("part_id", 64) },
+  after_order_payments: { order_id: readText("order_id", 64), part_id: readText("part_id", 64) },
+  commodity_list: { list_id: readPositiveInt("list_id") },
+  alternatives: { commodity_id: readPositiveInt("commodity_id") },
+  branches: { latitude: readFinite("latitude"), longitude: readFinite("longitude") },
+  search: { search_term: readText("search_term", 200) },
+  category: { category_id: readPositiveInt("category_id") },
+  facets: { category_id: readPositiveInt("category_id") },
+  web_after_payment_dialog: { order_id: readText("order_id", 64) },
+};
+
+/** Throws a ZodError (reported as "Invalid arguments — args.<field>: …", no bug-report hint). */
+function validateReadArgs(operation: string, args: Record<string, unknown>): void {
+  const shape = READ_REQUIRED_ARGS[operation];
+  if (!shape) return;
+  const parsed = z.object(shape).passthrough().safeParse(args);
+  if (!parsed.success) {
+    throw new ZodError(parsed.error.issues.map((i) => ({ ...i, path: ["args", ...i.path], message: `${operation}: ${i.message}` })));
+  }
 }
 
 export class MobileAccount {
-  private pending?: MobileCheckoutPreview;
-  private pendingMutation?: { token: string; action: string };
-  constructor(private readonly api: MobileApi) {}
+  private pending?: MobileCheckoutPreview & { expiresAt: number };
+  /** One pending token per action (several actions may be pending at once). */
+  private readonly pendingMutations = new Map<string, { token: string; payloadHash?: string; expiresAt: number }>();
+  /** Numeric user id of the signed-in account, learned from a `user_data` read. */
+  private knownUserId?: string;
+  /** Actions `prepare_mutation` may issue a token for (all of MUTATION_ACTIONS unless the operator narrowed it; see tools/allowlist.ts). */
+  readonly mutationActions: readonly (typeof MUTATION_ACTIONS)[number][];
+  constructor(private readonly api: MobileApi, allowedActions?: readonly string[]) {
+    this.mutationActions = allowedActions ? MUTATION_ACTIONS.filter((a) => allowedActions.includes(a)) : MUTATION_ACTIONS;
+    if (api.userId !== undefined && Number.isSafeInteger(api.userId) && api.userId > 0) this.knownUserId = String(api.userId);
+  }
 
   async authStart(): Promise<OAuthStart> { return this.api.startOAuth(); }
   async authDiscovery(): Promise<unknown> { return this.api.discovery(); }
-  async authExchange(code: string, state: string): Promise<unknown> { return this.api.exchangeOAuthCode(code, state); }
+  async authExchange(code: string, state?: string): Promise<unknown> {
+    // A new sign-in may belong to another account: forget the learned user id.
+    this.knownUserId = undefined;
+    return this.api.exchangeOAuthCode(code, state);
+  }
+
+  /** Remember the signed-in user id from a getUserData envelope. */
+  private learnUserId(env: unknown): unknown {
+    const id = sessionUserIdFrom(env);
+    if (id) this.knownUserId = id;
+    return env;
+  }
+
+  /** `requireUserId` plus a refusal when the id differs from the signed-in
+   * account's id (known once `profile`/`user_data` has been read). */
+  private userIdFor(value: unknown): string {
+    const uid = requireUserId(value);
+    if (this.knownUserId !== undefined && uid !== this.knownUserId) {
+      throw new UserError(`user_id ${uid} is not the signed-in account (profile/user_data reports user_id ${this.knownUserId}); refusing to send it.`);
+    }
+    return uid;
+  }
+
+  /** Credential/identity mutations: confirm `user_id` against a fresh
+   * `user_data` read right before sending. Fails closed — if the signed-in
+   * user id cannot be read, nothing is sent. */
+  private async confirmSessionUserId(value: unknown, action: IdentityCheckedMutation): Promise<string> {
+    const uid = requireUserId(value);
+    let env: unknown;
+    try {
+      env = await this.api.userData();
+    } catch (err) {
+      throw new Error(`${action} refused: could not confirm the signed-in account's user id (user_data read failed: ${err instanceof Error ? err.message : String(err)}). Nothing was sent; check account_status and retry with a new prepare_mutation token.`);
+    }
+    const sessionId = sessionUserIdFrom(env);
+    if (!sessionId) {
+      throw new UserError(`${action} refused: user_data did not report a signed-in user id (anonymous or expired session). Nothing was sent; sign in with auth_start → auth_exchange first.`);
+    }
+    this.knownUserId = sessionId;
+    if (uid !== sessionId) throw new UserError(`${action} refused: user_id ${uid} is not the signed-in account (user_data reports user_id ${sessionId}). Nothing was sent.`);
+    return uid;
+  }
 
   async read(operation: string, args: Record<string, unknown> = {}): Promise<unknown> {
+    validateReadArgs(operation, args);
     switch (operation) {
       case "url_info": return this.api.urlInfo(String(args.url ?? ""));
       case "legacy_product": return this.api.legacyProduct(Number(args.product_id), { pgrik: args.pgrik ? String(args.pgrik) : undefined, ucik: args.ucik ? String(args.ucik) : undefined, country: args.country ? String(args.country) : undefined, electronicContentOnly: args.electronic_content_only === undefined ? undefined : Boolean(args.electronic_content_only) });
       case "router_product": return this.api.routerProduct(Number(args.product_id), { pgrik: args.pgrik ? String(args.pgrik) : undefined, ucik: args.ucik ? String(args.ucik) : undefined, country: args.country ? String(args.country) : undefined, electronicContentOnly: args.electronic_content_only === undefined ? undefined : Boolean(args.electronic_content_only) });
-      case "quick_order_summary": return this.api.quickOrderSummary(String(args.user_id ?? ""), Number(args.commodity_id), { pgrik: args.pgrik ? String(args.pgrik) : undefined, ucik: args.ucik ? String(args.ucik) : undefined });
+      case "quick_order_summary": return this.api.quickOrderSummary(this.userIdFor(args.user_id), Number(args.commodity_id), { pgrik: args.pgrik ? String(args.pgrik) : undefined, ucik: args.ucik ? String(args.ucik) : undefined });
       case "user_review": return this.api.commodityReviews(Number(args.commodity_id));
       case "discussion_posts": return this.api.discussionPosts(Number(args.commodity_id), Number(args.page_start ?? 0), { parentId: args.parent_id === undefined ? undefined : Number(args.parent_id), showOnlyWithoutAnswer: args.show_only_without_answer === undefined ? undefined : Boolean(args.show_only_without_answer), orderBy: args.order_by === undefined ? undefined : Number(args.order_by) });
-      case "premium_trial": return this.api.premiumTrial(String(args.user_id ?? ""));
+      case "premium_trial": return this.api.premiumTrial(this.userIdFor(args.user_id));
       case "validate_login_name": return this.api.validateLoginName(String(args.email ?? ""));
       case "o3_info": return this.api.o3Info();
       case "validate_isic": return this.api.validateIsic({ cardNumber: String(args.card_number ?? ""), name: String(args.name ?? "") });
       case "order_helpdesk_questions": return this.api.orderHelpdeskQuestions();
-      case "user_data": return this.api.userData();
+      case "user_data": return this.learnUserId(await this.api.userData());
       case "contacts": return this.api.contacts();
       case "visitor_navigation": return this.api.visitorNavigation();
-      case "user_navigation": return this.api.userNavigation(String(args.user_id ?? ""), args.eshop_url ? String(args.eshop_url) : undefined);
+      case "user_navigation": return this.api.userNavigation(this.userIdFor(args.user_id), args.eshop_url ? String(args.eshop_url) : undefined);
       case "catalog_user_navigation": return this.api.catalogUserNavigation();
       case "anonymous_orders": return this.api.anonymousOrders(String(args.invoice_number ?? ""));
       case "anonymous_order": return this.api.anonymousOrder(String(args.order_id ?? ""));
-      case "user_order": return this.api.userOrder(Number(args.user_flag ?? 0), String(args.order_id ?? ""), Boolean(args.initial_created));
+      case "user_order": return this.order(String(args.order_id ?? ""), undefined, args.user_id === undefined ? undefined : String(args.user_id), Boolean(args.initial_created)).then((r) => (r as { order: unknown }).order);
       case "order_part": return this.api.orderPart(String(args.order_id ?? ""), String(args.part_id ?? ""));
       case "after_order_payments": return this.api.afterOrderPayments(String(args.order_id ?? ""), String(args.part_id ?? ""));
       case "order_add_info": return this.api.orderAddInfo();
@@ -208,7 +367,7 @@ export class MobileAccount {
       case "facets": return this.api.facets(Number(args.category_id), args.type ? String(args.type) : "CATEGORY", Number(args.type_id ?? 0), args.search ? String(args.search) : "");
       case "ean_lookup": {
         const list = Array.isArray(args.ean_list) ? args.ean_list.map(String) : [];
-        if (list.length === 0 || list.length > 20) throw new Error("ean_list must be an array of 1-20 EAN strings");
+        if (list.length === 0 || list.length > 20) throw new UserError("ean_list must be an array of 1-20 EAN strings");
         return this.api.eanLookup(list);
       }
       case "hierarchical_filter": return this.api.hierarchicalFilter(args as Record<string, unknown>);
@@ -218,7 +377,7 @@ export class MobileAccount {
       case "web_after_payment_dialog": return this.webAfterPaymentDialog(String(args.order_id ?? ""), args.order_hash === undefined ? undefined : String(args.order_hash));
       case "web_zip_codes": {
         const input = String(args.input ?? "");
-        if (input.length === 0 || input.length > 64) throw new Error("input must be a place name or zip (1-64 chars)");
+        if (input.length === 0 || input.length > 64) throw new UserError("input must be a place name or zip (1-64 chars)");
         return this.api.webZipCodes(input);
       }
       case "chat_navigation": {
@@ -227,89 +386,85 @@ export class MobileAccount {
       }
       case "home_categories": {
         const categoryId = Number(args.category_id ?? 1);
-        if (!Number.isInteger(categoryId) || categoryId < 1) throw new Error("category_id must be a positive integer");
+        if (!Number.isInteger(categoryId) || categoryId < 1) throw new UserError("category_id must be a positive integer");
         const pgri = args.pgri === undefined ? undefined : String(args.pgri);
         const ui = args.ui === undefined ? undefined : String(args.ui);
         for (const [name, value] of [["pgri", pgri], ["ui", ui]] as const) {
-          if (value !== undefined && (value.length === 0 || value.length > 64)) throw new Error(`${name} must be a string (max 64; copy it from the catalog_user_navigation response)`);
+          if (value !== undefined && (value.length === 0 || value.length > 64)) throw new UserError(`${name} must be a string (max 64; copy it from the catalog_user_navigation response)`);
         }
         return this.api.homeCategories(categoryId, pgri, ui);
       }
-      default: throw new Error(`Unsupported mobile read operation: ${operation}`);
+      default: throw new UserError(`Unsupported mobile read operation: ${operation}`);
     }
   }
 
-  status(): AccountStatus {
-    const exp = this.api.tokenExpiresAtMs;
-    return {
-      authenticated: this.api.isAuthenticated,
-      visitorId: this.api.visitorId,
-      apiBaseUrl: this.api.baseUrl,
-      tokenLoaded: this.api.hasAccessToken,
-      ...(exp !== undefined ? { tokenExpiresAt: new Date(exp).toISOString(), tokenExpired: exp <= Date.now() } : {}),
-      canRefresh: this.api.canRefresh,
-      ...(this.api.refreshError ? { lastRefreshError: this.api.refreshError } : {}),
-    };
-  }
-
-  /** Run an account call and verify Alza bound it to the signed-in user. An expired or
-   * rejected bearer is answered with HTTP 200 as an anonymous visitor (`user_id: -1`), so
-   * on that shape refresh once and retry, then fail loudly instead of returning anonymous
-   * data. ALZA_ALLOW_ANONYMOUS=true restores the upstream fall-through. */
-  private async bound<T>(op: string, run: () => Promise<T>): Promise<T> {
-    let res = await run();
-    if (!isAnonymous(res)) return res;
-    if (await this.api.refreshAccessToken()) {
-      res = await run();
-      if (!isAnonymous(res)) return res;
-    }
-    if (/^(1|true|yes)$/i.test(process.env.ALZA_ALLOW_ANONYMOUS ?? "")) return res;
-    const why = !this.api.hasAccessToken
-      ? "No access token is loaded."
-      : `Token refresh failed${this.api.refreshError ? ` (${this.api.refreshError})` : ""}.`;
-    throw new Error(`${op}: Alza answered as an anonymous visitor (user_id -1), so this would not reach your account. ${why} Run auth_start, sign in, then auth_exchange.`);
+  status(): { authenticated: boolean; visitorId: string; apiBaseUrl: string; expiresAt?: string; expired?: boolean } {
+    return { authenticated: this.api.isAuthenticated, visitorId: this.api.visitorId, apiBaseUrl: this.api.baseUrl, ...this.api.tokenExpiry };
   }
 
   /** Typed user-management reads (profile/address book, contacts). */
-  async profile(): Promise<unknown> { return this.bound("profile", () => this.api.userData()); }
+  async profile(): Promise<unknown> { return this.learnUserId(await this.api.userData()); }
   async contacts(): Promise<unknown> { return this.api.contacts(); }
 
   /** Registration (APK `Register` DTO) — high-impact, one-time token. */
   async register(payload: Record<string, unknown>, token: string): Promise<unknown> {
-    this.assertMutationToken("register", token);
+    this.assertMutationToken("register", token, payload);
     validateRegisterPayload(payload);
     const result = await this.api.register({ email: payload.email as string, phone: payload.phone as string, pwd: payload.pwd as string, code: optionalString(payload, "code", 32) });
-    this.pendingMutation = undefined;
     return result;
   }
 
-  private assertMutationToken(action: string, token: string): void {
-    if (!this.pendingMutation || this.pendingMutation.action !== action || this.pendingMutation.token !== token) {
-      throw new Error(`Invalid or expired ${action} confirmation token; call prepare_mutation again.`);
+  /** Checks AND consumes the pending one-time token synchronously, before the
+   * caller's first `await` (issue #56): concurrent calls carrying the same
+   * token cannot all pass, and a failed or rejected attempt also spends it —
+   * a retry needs a fresh `prepare_mutation`. A token presented for a
+   * different action is not consumed.
+   *
+   * Issue #79: each action has its own pending slot; a token expires after
+   * MUTATION_TOKEN_TTL_MS; and a token prepared with a payload is accepted only
+   * for the same payload (canonical SHA-256, see `mutationPayloadHash`). An
+   * expired or payload-mismatched token is spent, so nothing is sent. */
+  private assertActionAllowed(action: string): void {
+    if (!(this.mutationActions as readonly string[]).includes(action)) {
+      throw new UserError(`Mutation action ${action} is disabled on this deployment (allowed: ${this.mutationActions.join(", ") || "none"}).`);
+    }
+  }
+
+  private assertMutationToken(action: string, token: string, bound: Record<string, unknown>, message = `Invalid or expired ${action} confirmation token; call prepare_mutation again.`): void {
+    this.assertActionAllowed(action);
+    const pending = this.pendingMutations.get(action);
+    if (!pending || typeof token !== "string" || !tokensEqual(pending.token, token)) throw new UserError(message);
+    this.pendingMutations.delete(action);
+    if (Date.now() >= pending.expiresAt) {
+      throw new UserError(`The ${action} confirmation token expired (tokens are valid for ${MUTATION_TOKEN_TTL_MS / 60_000} minutes); nothing was sent — call prepare_mutation again.`);
+    }
+    if (pending.payloadHash !== undefined && mutationPayloadHash(action, bound) !== pending.payloadHash) {
+      throw new UserError(`The ${action} arguments differ from the payload confirmed with prepare_mutation; nothing was sent and the token is spent. Call prepare_mutation again with exactly the arguments you will pass (all except confirmation_token).`);
     }
   }
 
   private actionFrom(action: Record<string, unknown>): ServerAppAction {
     const a = action as unknown as ServerAppAction;
     if (!a || typeof a !== "object" || !a.form || typeof a.form !== "object" || !a.form.meta || typeof a.form.meta.href !== "string" || !a.form.meta.href) {
-      throw new Error("action must be an AppAction object with form.meta.href (copy it from the response of a prior alza tool)");
+      throw new UserError("action must be an AppAction object with form.meta.href (copy it from the response of a prior alza tool)");
     }
     return a;
   }
 
-  private executeAction(action: ServerAppAction, opts: { token?: string; extraValues?: AppActionValue[]; files?: AppActionFilePart[] } = {}): Promise<unknown> {
+  private executeAction(action: ServerAppAction, routePolicy: AppActionRoutePolicy, opts: { token?: string; extraValues?: AppActionValue[]; files?: AppActionFilePart[] } = {}): Promise<unknown> {
     return this.api.executeAppAction(action, {
       allowMutation: true,
       confirmationToken: opts.token,
       extraValues: opts.extraValues,
       files: opts.files,
+      routePolicy,
     });
   }
 
   /** Address-book create/edit (dynamic form action from the profile response). */
   async addressUpsert(kind: "create" | "edit", action: Record<string, unknown>, payload: Record<string, unknown>, token: string): Promise<unknown> {
     const op = kind === "create" ? "address_create" : "address_edit";
-    this.assertMutationToken(op, token);
+    this.assertMutationToken(op, token, { kind, action, ...payload });
     validateAddressPayload(payload);
     const extra: AppActionValue[] = [
       { name: "name", value: payload.name, kind: "text" },
@@ -325,32 +480,38 @@ export class MobileAccount {
     if (addressType) extra.push({ name: "addressType", value: addressType, kind: "text" });
     const addressId = optionalInt(payload, "address_id");
     if (kind === "edit" && addressId !== undefined) extra.push({ name: "id", value: addressId, kind: "integer" });
-    const result = await this.executeAction(this.actionFrom(action), { token, extraValues: extra });
-    this.pendingMutation = undefined;
+    const result = await this.executeAction(this.actionFrom(action), APP_ACTION_ROUTE_POLICIES.addressWrite, { token, extraValues: extra });
     return result;
   }
 
   /** Address-book delete (per-address delete action from the profile response). */
   async addressDelete(action: Record<string, unknown>, payload: Record<string, unknown>, token: string): Promise<unknown> {
-    this.assertMutationToken("address_delete", token);
+    this.assertMutationToken("address_delete", token, { action, ...payload });
     const addressId = requireInt(payload, "address_id");
-    const result = await this.executeAction(this.actionFrom(action), { token, extraValues: [{ name: "id", value: addressId, kind: "integer" }] });
-    this.pendingMutation = undefined;
+    const result = await this.executeAction(this.actionFrom(action), APP_ACTION_ROUTE_POLICIES.addressWrite, { token, extraValues: [{ name: "id", value: addressId, kind: "integer" }] });
     return result;
   }
 
   /** Address search/autocomplete (read, no token). */
   async addressSearch(action: Record<string, unknown>, query: string): Promise<unknown> {
-    if (typeof query !== "string" || query.length === 0 || query.length > 50) throw new Error("query must be a non-empty string (max 50)");
-    return this.api.executeAppAction(this.actionFrom(action), { extraValues: [{ name: "search", value: query, kind: "text" }] });
+    if (typeof query !== "string" || query.length === 0 || query.length > 50) throw new UserError("query must be a non-empty string (max 50)");
+    return this.api.executeAppAction(this.actionFrom(action), { extraValues: [{ name: "search", value: query, kind: "text" }], routePolicy: APP_ACTION_ROUTE_POLICIES.addressSearch });
+  }
+
+  /** Issue #72: `addressSearchAction` is only present when the profile carries
+   * it, so without one the zip/city search uses the live-verified D5 lookup
+   * (`GET /services/restservice.svc/v1/getZipCodes?deliveryId=0&search=`). */
+  async zipCitySearch(query: string): Promise<unknown> {
+    if (typeof query !== "string" || query.trim().length === 0 || query.length > 50) throw new UserError("query must be a non-empty string (max 50)");
+    return this.api.zipCodes(query.trim());
   }
 
   /** OR6 (2026-09-22): order search — typed read over the server-provided
    * search form (`POST .../v1/orders/search/results`, form-urlencoded). */
   async orderSearch(searchTerm: string, userId?: string): Promise<unknown> {
     const term = String(searchTerm ?? "").trim();
-    if (term.length === 0 || term.length > 64) throw new Error("search_term must be 1-64 characters (e.g. an order number like '1058 423 434')");
-    const uid = requireUserId(userId ?? this.api.userId);
+    if (term.length === 0 || term.length > 64) throw new UserError("search_term must be 1-64 characters (e.g. an order number like '1058 423 434')");
+    const uid = this.userIdFor(userId ?? this.api.userId);
     return this.api.orderSearch(uid, term);
   }
 
@@ -358,27 +519,32 @@ export class MobileAccount {
    * navigation's `archiveOrders` section (`GET .../v1/orders/archive`).
    * Read-only (no token). `hide_cancelled_orders` mirrors the app's
    * "Skrýt zrušené" toggle; the APK form default is `false` (include cancelled). */
-  async orderArchive(opts: { user_id?: string; hide_cancelled_orders?: boolean; limit?: number } = {}): Promise<unknown> {
-    const uid = requireUserId(opts.user_id ?? this.api.userId);
+  async orderArchive(opts: { user_id?: string; hide_cancelled_orders?: boolean; limit?: number; offset?: number } = {}): Promise<unknown> {
+    const uid = this.userIdFor(opts.user_id ?? this.api.userId);
     const hide = opts.hide_cancelled_orders ?? false;
-    if (typeof hide !== "boolean") throw new Error("hide_cancelled_orders must be a boolean");
+    if (typeof hide !== "boolean") throw new UserError("hide_cancelled_orders must be a boolean");
     let limit: number | undefined;
     if (opts.limit !== undefined) {
       limit = opts.limit;
-      if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("limit must be an integer between 1 and 100");
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new UserError("limit must be an integer between 1 and 100");
     }
-    return this.api.orderArchive(uid, hide, limit);
+    let offset: number | undefined;
+    if (opts.offset !== undefined) {
+      offset = opts.offset;
+      if (!Number.isInteger(offset) || offset < 0) throw new UserError("offset must be a non-negative integer");
+    }
+    return this.api.orderArchive(uid, hide, limit, offset);
   }
 
   /** AT3 (2026-09-24): vision/barcode product lookup — typed read over the APK's
    * static route `POST .../v1/getProductByEANlist` (`{eanList}`). Read-only. */
   async productByEan(eans: unknown): Promise<unknown> {
     if (!Array.isArray(eans) || eans.length === 0 || eans.length > 20) {
-      throw new Error("eans must be a non-empty array of at most 20 barcode values");
+      throw new UserError("eans must be a non-empty array of at most 20 barcode values");
     }
     const list = eans.map((v, i) => {
       const s = String(v ?? "").trim();
-      if (!/^\d{6,14}$/.test(s)) throw new Error(`eans[${i}] must be a 6-14 digit barcode (EAN-8/13/14)`);
+      if (!/^\d{6,14}$/.test(s)) throw new UserError(`eans[${i}] must be a 6-14 digit barcode (EAN-8/13/14)`);
       return s;
     });
     return this.api.productByEan(list);
@@ -388,7 +554,7 @@ export class MobileAccount {
    * (`gdprInfoAction` + `deleteAccountAction`) plus the export dialog
    * (`AccountGdprDialog` with `emailInfo` + `sendGdprInfoForm`). Read-only. */
   async gdprInfo(userId: string): Promise<unknown> {
-    const uid = requireUserId(userId);
+    const uid = this.userIdFor(userId);
     const personalDetails = await this.api.userAccountPersonalDetails(uid);
     const pd = (personalDetails ?? {}) as Record<string, unknown>;
     const action = (pd.gdprInfoAction ?? {}) as Record<string, unknown>;
@@ -406,37 +572,41 @@ export class MobileAccount {
   /** A17 (2026-09-22): GDPR export trigger (low-risk mutation, one-time token).
    * Sends the XML personal-data export to the account's own login email. */
   async gdprExport(payload: Record<string, unknown>, token: string): Promise<unknown> {
-    this.assertMutationToken("gdpr_export", token);
-    const uid = requireUserId(payload.user_id);
+    this.assertMutationToken("gdpr_export", token, payload);
+    return this.sendGdprExport(payload);
+  }
+
+  /** Token already consumed by the caller (`gdprExport` or `mutateList`). */
+  private async sendGdprExport(payload: Record<string, unknown>): Promise<unknown> {
+    const uid = this.userIdFor(payload.user_id);
     const result = await this.api.gdprExport(uid);
-    this.pendingMutation = undefined;
     return result ?? { accepted: true };
   }
 
   /** A14 (2026-09-22): change the account password (credential mutation, one-time
    * token). Logs the user out of every device on success. */
   async changePassword(payload: Record<string, unknown>, token: string): Promise<unknown> {
-    this.assertMutationToken("change_password", token);
-    const uid = requireUserId(payload.user_id);
+    this.assertMutationToken("change_password", token, payload);
+    requireUserId(payload.user_id);
     const oldPassword = requireString(payload, "old_password", 64);
     const newPassword = requireString(payload, "new_password", 64);
     const confirm = requireString(payload, "new_password_confirm", 64);
-    if (newPassword.length < 8) throw new Error("new_password must be at least 8 characters");
-    if (newPassword !== confirm) throw new Error("new_password and new_password_confirm must match");
-    if (newPassword === oldPassword) throw new Error("new_password must differ from old_password");
+    if (newPassword.length < 8) throw new UserError("new_password must be at least 8 characters");
+    if (newPassword !== confirm) throw new UserError("new_password and new_password_confirm must match");
+    if (newPassword === oldPassword) throw new UserError("new_password must differ from old_password");
+    const uid = await this.confirmSessionUserId(payload.user_id, "change_password");
     const result = await this.api.changePassword(uid, oldPassword, newPassword);
-    this.pendingMutation = undefined;
     return result ?? { changed: true };
   }
 
   /** A15 (2026-09-22): enable/disable SMS two-factor (one-time token). */
   async twoFactorSet(payload: Record<string, unknown>, token: string): Promise<unknown> {
-    this.assertMutationToken("two_factor_set", token);
-    const uid = requireUserId(payload.user_id);
+    this.assertMutationToken("two_factor_set", token, payload);
+    requireUserId(payload.user_id);
     const enabled = payload.enabled;
-    if (typeof enabled !== "boolean") throw new Error("enabled must be a boolean (true to turn 2FA on, false to turn it off)");
+    if (typeof enabled !== "boolean") throw new UserError("enabled must be a boolean (true to turn 2FA on, false to turn it off)");
+    const uid = await this.confirmSessionUserId(payload.user_id, "two_factor_set");
     const result = await this.api.setTwoFactor(uid, enabled);
-    this.pendingMutation = undefined;
     return result ?? { enabled };
   }
 
@@ -444,32 +614,32 @@ export class MobileAccount {
    * Accepts separators (`+420 777 123 456`); sends the compact international
    * form (the account's stored shape, e.g. `+420601234567`). */
   async phoneChange(payload: Record<string, unknown>, token: string): Promise<unknown> {
-    this.assertMutationToken("phone_change", token);
-    const uid = requireUserId(payload.user_id);
+    this.assertMutationToken("phone_change", token, payload);
+    requireUserId(payload.user_id);
     const phone = requireString(payload, "phone", 24).replace(/[\s-]/g, "");
-    if (!/^\+\d{1,3}\d{5,15}$/.test(phone)) throw new Error("phone must be an international number, e.g. '+420777123456' (separators allowed)");
+    if (!/^\+\d{1,3}\d{5,15}$/.test(phone)) throw new UserError("phone must be an international number, e.g. '+420777123456' (separators allowed)");
+    const uid = await this.confirmSessionUserId(payload.user_id, "phone_change");
     const result = await this.api.changePhone(uid, phone);
-    this.pendingMutation = undefined;
     return result ?? { phone };
   }
 
   /** A16 bonus (2026-09-22): change the contact email (one-time token). */
   async emailChange(payload: Record<string, unknown>, token: string): Promise<unknown> {
-    this.assertMutationToken("email_change", token);
-    const uid = requireUserId(payload.user_id);
+    this.assertMutationToken("email_change", token, payload);
+    requireUserId(payload.user_id);
     const email = requireString(payload, "email", 100);
-    if (!EMAIL_RE.test(email)) throw new Error("email must be a valid address");
+    if (!EMAIL_RE.test(email)) throw new UserError("email must be a valid address");
+    const uid = await this.confirmSessionUserId(payload.user_id, "email_change");
     const result = await this.api.changeEmail(uid, email);
-    this.pendingMutation = undefined;
     return result ?? { email };
   }
 
   /** A18 (2026-09-22): delete the account (irreversible, one-time token). */
   async deleteAccount(payload: Record<string, unknown>, token: string): Promise<unknown> {
-    this.assertMutationToken("delete_account", token);
-    const uid = requireUserId(payload.user_id);
+    this.assertMutationToken("delete_account", token, payload);
+    requireUserId(payload.user_id);
+    const uid = await this.confirmSessionUserId(payload.user_id, "delete_account");
     const result = await this.api.deleteAccount(uid);
-    this.pendingMutation = undefined;
     return result ?? { deleted: true };
   }
 
@@ -477,7 +647,10 @@ export class MobileAccount {
    * `detailAction` copied verbatim from the `complaint_claims` list response
    * (same executor pattern as K1; read-only, no token). */
   async claimDetail(action: Record<string, unknown>): Promise<unknown> {
-    return this.api.executeAppAction(this.actionFrom(action));
+    // Issue #72: the per-claim `detailAction` is a plain link; read it as a
+    // GET pinned to the warranty-claims route family.
+    if (MobileAccount.isPlainLink(action)) return this.readUserLink(action, WARRANTY_CLAIMS_PATH, "action");
+    return this.api.executeAppAction(this.actionFrom(action), { routePolicy: APP_ACTION_ROUTE_POLICIES.claimsRead });
   }
 
   /** OR10 (2026-09-22): invoice/document download. `document` is the
@@ -488,48 +661,37 @@ export class MobileAccount {
     const self = (document?.self ?? {}) as Record<string, unknown>;
     const href = self.href;
     if (typeof href !== "string" || href.length === 0) {
-      throw new Error("document.self.href is required (copy the Document object verbatim from a prior order/search response)");
+      throw new UserError("document.self.href is required (copy the Document object verbatim from a prior order/search response)");
     }
     const out = await this.api.downloadDocument(href);
     const name = typeof document.name === "string" ? document.name : null;
-    // ALZA_PDF_MODE=text: return extracted PDF text instead of a multi-hundred-KB base64 blob,
-    // which a chat model cannot use. `href` stays in the result for clients that fetch the file themselves.
-    if ((process.env.ALZA_PDF_MODE ?? "base64").toLowerCase() === "text" && out.base64) {
-      const bytes = Buffer.from(out.base64, "base64");
-      if (bytes.subarray(0, 5).toString("latin1") === "%PDF-") {
-        const { extractText, getDocumentProxy } = await import("unpdf");
-        const pdf = await getDocumentProxy(new Uint8Array(bytes));
-        const { totalPages, text } = await extractText(pdf, { mergePages: true });
-        const MAX_CHARS = 20_000;
-        const pdfText = text.replace(/[ \t]+\n/g, "\n").trim();
-        return {
-          name,
-          ...out,
-          base64: null,
-          pdfPages: totalPages,
-          pdfText: pdfText.slice(0, MAX_CHARS),
-          pdfTextTruncated: pdfText.length > MAX_CHARS,
-        };
-      }
+    // Deploy patch: ALZA_PDF_MODE=text returns the extracted PDF text instead of a
+    // multi-hundred-KB base64 blob a chat model cannot use. `href` stays in the result.
+    if ((process.env.ALZA_PDF_MODE ?? "base64").toLowerCase() === "text" && typeof out.base64 === "string") {
+      const text = await pdfText(out.base64);
+      if (text) return { name, ...out, base64: null, ...text };
     }
     return { name, ...out };
   }
 
   /** Payments family. */
   async paymentMethods(selectedDeliveryOptionId?: number): Promise<unknown> {
-    if (selectedDeliveryOptionId !== undefined && (!Number.isInteger(selectedDeliveryOptionId) || selectedDeliveryOptionId < 1)) throw new Error("selected_delivery_option_id must be a positive integer");
+    if (selectedDeliveryOptionId !== undefined && (!Number.isInteger(selectedDeliveryOptionId) || selectedDeliveryOptionId < 1)) throw new UserError("selected_delivery_option_id must be a positive integer");
     return this.api.paymentMethods(selectedDeliveryOptionId);
   }
 
   async afterOrderPayments(orderId: string, partId: string): Promise<unknown> {
-    if (typeof orderId !== "string" || orderId.length === 0 || orderId.length > 64) throw new Error("order_id must be a non-empty string (max 64)");
-    if (typeof partId !== "string" || partId.length === 0 || partId.length > 64) throw new Error("part_id must be a non-empty string (max 64)");
-    return this.api.afterOrderPayments(orderId, partId);
+    if (typeof orderId !== "string" || orderId.length === 0 || orderId.length > 64) throw new UserError("order_id must be a non-empty string (max 64)");
+    if (typeof partId !== "string" || partId.length === 0 || partId.length > 64) throw new UserError("part_id must be a non-empty string (max 64)");
+    // Issue #79: a 200 `err:1` envelope ("order does not exist") is a failure, not a list.
+    const res = await this.api.afterOrderPayments(orderId, partId);
+    assertNotRejected(res);
+    return res;
   }
 
   /** After-order payment execution (APK `AfterOrderRequestBody`) — money movement, one-time token. */
   async payAfterOrder(payload: Record<string, unknown>, token: string): Promise<unknown> {
-    this.assertMutationToken("after_order_payment", token);
+    this.assertMutationToken("after_order_payment", token, payload);
     validateAfterOrderPaymentPayload(payload);
     const result = await this.api.afterOrderPayment({
       id: payload.order_id as string,
@@ -538,7 +700,6 @@ export class MobileAccount {
       cardId: optionalInt(payload, "card_id"),
       deviceFingerprint: optionalString(payload, "device_fingerprint", 128),
     });
-    this.pendingMutation = undefined;
     return result;
   }
 
@@ -547,16 +708,16 @@ export class MobileAccount {
    * HATEOAS links (`order/{basketId}/item/{itemId}`), which `webCart` needs. */
   async webAddToCart(payload: Record<string, unknown>): Promise<unknown> {
     const commodityId = requireInt(payload, "commodity_id");
-    if (commodityId < 1) throw new Error("commodity_id must be a positive integer");
+    if (commodityId < 1) throw new UserError("commodity_id must be a positive integer");
     const count = payload.count === undefined || payload.count === null ? 1 : requireInt(payload, "count");
-    if (count < 1 || count > 99) throw new Error("count must be between 1 and 99");
+    if (count < 1 || count > 99) throw new UserError("count must be between 1 and 99");
     const res = await this.api.webAddToCart(commodityId, count);
     const m = JSON.stringify(res).match(/order\/(\d+)\/item\/(\d+)/);
     return { basket_id: m ? Number(m[1]) : undefined, item_id: m ? Number(m[2]) : undefined, response: res };
   }
 
   async webCart(basketId: number): Promise<unknown> {
-    if (!Number.isInteger(basketId) || basketId < 1) throw new Error("basket_id must be a positive integer (from web_add_to_cart)");
+    if (!Number.isInteger(basketId) || basketId < 1) throw new UserError("basket_id must be a positive integer (from web_add_to_cart)");
     return this.api.webCart(basketId);
   }
 
@@ -564,20 +725,20 @@ export class MobileAccount {
    * visitor-keyed (no account state) — the send is a conversational write,
    * token-free like web_add_to_cart. */
   async chatNavigation(country?: string): Promise<unknown> {
-    const c = country === undefined ? "CZ" : String(country);
-    if (!/^[A-Za-z]{2}$/.test(c)) throw new Error("country must be a 2-letter code (e.g. CZ)");
+    const c = country === undefined ? this.api.country : String(country);
+    if (!/^[A-Za-z]{2}$/.test(c)) throw new UserError("country must be a 2-letter code (e.g. CZ)");
     return this.api.chatNavigation(c.toUpperCase());
   }
 
   async chatSend(payload: Record<string, unknown>): Promise<unknown> {
     const pageType = requireInt(payload, "page_type");
-    if (pageType < 1 || pageType > 30) throw new Error("page_type must be 1-30 (1=product detail, 5=Order1, 6=Order2, 24=Order4 per the W18 capture)");
-    const country = payload.country === undefined ? "CZ" : String(payload.country);
-    if (!/^[A-Za-z]{2}$/.test(country)) throw new Error("country must be a 2-letter code (e.g. CZ)");
+    if (pageType < 1 || pageType > 30) throw new UserError("page_type must be 1-30 (1=product detail, 5=Order1, 6=Order2, 24=Order4 per the W18 capture)");
+    const country = payload.country === undefined ? this.api.country : String(payload.country);
+    if (!/^[A-Za-z]{2}$/.test(country)) throw new UserError("country must be a 2-letter code (e.g. CZ)");
     const opt = (name: string, max: number): string | null => {
       if (payload[name] === undefined || payload[name] === null) return null;
       const v = String(payload[name]);
-      if (v.length > max) throw new Error(`${name} must be at most ${max} characters`);
+      if (v.length > max) throw new UserError(`${name} must be at most ${max} characters`);
       return v;
     };
     const listCategoryId = payload.list_category_id === undefined || payload.list_category_id === null
@@ -594,7 +755,7 @@ export class MobileAccount {
 
   async webZipCodes(input: string): Promise<unknown> {
     const s = String(input ?? "");
-    if (s.length === 0 || s.length > 64) throw new Error("input must be a place name or zip (1-64 chars; the WCF twin takes {Search: input})");
+    if (s.length === 0 || s.length > 64) throw new UserError("input must be a place name or zip (1-64 chars; the WCF twin takes {Search: input})");
     return this.api.webZipCodes(s);
   }
 
@@ -608,19 +769,19 @@ export class MobileAccount {
     const orderId = optionalInt(args, "order_id");
     const groupId = optionalInt(args, "group_id");
     const placeId = optionalInt(args, "place_id");
-    if (placeId !== undefined && placeId < 1) throw new Error("place_id must be a positive integer");
+    if (placeId !== undefined && placeId < 1) throw new UserError("place_id must be a positive integer");
     let types: number[] | undefined;
     if ("types" in args && args.types !== null && args.types !== undefined) {
-      if (!Array.isArray(args.types) || args.types.length === 0 || args.types.length > 5) throw new Error("types must be an array of 1-5 pickup type ids");
+      if (!Array.isArray(args.types) || args.types.length === 0 || args.types.length > 5) throw new UserError("types must be an array of 1-5 pickup type ids");
       types = args.types.map((t) => {
-        if (typeof t !== "number" || !Number.isInteger(t) || t < 1) throw new Error("types entries must be positive integers");
+        if (typeof t !== "number" || !Number.isInteger(t) || t < 1) throw new UserError("types entries must be positive integers");
         return t;
       });
     }
     const limit = optionalInt(args, "limit");
-    if (limit !== undefined && (limit < 1 || limit > 100)) throw new Error("limit must be between 1 and 100");
+    if (limit !== undefined && (limit < 1 || limit > 100)) throw new UserError("limit must be between 1 and 100");
     const offset = optionalInt(args, "offset");
-    if (offset !== undefined && offset < 0) throw new Error("offset must be zero or positive");
+    if (offset !== undefined && offset < 0) throw new UserError("offset must be zero or positive");
     const form = await this.api.webPickupPlaceForm({ orderId, groupId, latitude, longitude });
     const places = await this.api.webPickupPlaces({ types, latitude, longitude, orderId, groupId, limit, offset });
     const detail = placeId === undefined ? undefined : await this.api.webPickupPlaceDetail(placeId, orderId, groupId);
@@ -632,23 +793,23 @@ export class MobileAccount {
    * 113-gate retry → CheckOrder4 → SendOrder4). High-impact, one-time token.
    * The `save2` state skips the AlzaPlus/leasing gates (subscription/leasing id 0). */
   async webPlaceOrder(payload: Record<string, unknown>, token: string): Promise<unknown> {
-    this.assertMutationToken("web_place_order", token);
+    this.assertMutationToken("web_place_order", token, payload);
     const deliveryId = requireInt(payload, "delivery_id");
-    if (deliveryId < 1) throw new Error("delivery_id must be a positive integer");
+    if (deliveryId < 1) throw new UserError("delivery_id must be a positive integer");
     const groupId = optionalInt(payload, "delivery_group_id");
-    if (groupId !== undefined && groupId < 0) throw new Error("delivery_group_id must be zero or positive");
+    if (groupId !== undefined && groupId < 0) throw new UserError("delivery_group_id must be zero or positive");
     const parcelShopId = optionalString(payload, "parcel_shop_id", 32);
     const paymentId = requireInt(payload, "payment_id");
-    if (paymentId < 1) throw new Error("payment_id must be a positive integer");
+    if (paymentId < 1) throw new UserError("payment_id must be a positive integer");
     const name = requireString(payload, "name", 100);
     const street = requireString(payload, "street", 100);
     const city = requireString(payload, "city", 100);
     const zip = requireString(payload, "zip_code", 12);
-    if (!ZIP_RE.test(zip)) throw new Error("zip_code must be 3-12 alphanumeric characters, spaces, or dashes");
+    if (!ZIP_RE.test(zip)) throw new UserError("zip_code must be 3-12 alphanumeric characters, spaces, or dashes");
     const phone = requireString(payload, "phone", 20);
-    if (!/^[\d+()\s-]{6,20}$/.test(phone)) throw new Error("phone must be 6-20 characters (digits, +, parens, spaces, dashes)");
+    if (!/^[\d+()\s-]{6,20}$/.test(phone)) throw new UserError("phone must be 6-20 characters (digits, +, parens, spaces, dashes)");
     const email = requireString(payload, "email", 100);
-    if (!EMAIL_RE.test(email)) throw new Error("email is not a valid email address");
+    if (!EMAIL_RE.test(email)) throw new UserError("email is not a valid email address");
     const registerUser = payload.register_user === undefined ? false : Boolean(payload.register_user);
     const login = optionalString(payload, "login", 100) ?? email;
     const countryId = optionalInt(payload, "country_id") ?? 0;
@@ -692,7 +853,6 @@ export class MobileAccount {
     checkStep("CheckOrder4", checkRes);
     const sendRes = await this.api.webWcfStep("SendOrder4", send4);
     checkStep("SendOrder4", sendRes);
-    this.pendingMutation = undefined;
     const detail = (sendRes.GetOrderDetailAction ?? {}) as Record<string, unknown>;
     const webLink = typeof detail.webLink === "string" ? detail.webLink : typeof detail.href === "string" ? detail.href : undefined;
     // Live behavior (2026-09-06 and 2026-09-08): the top-level `OrderId` field of
@@ -714,8 +874,8 @@ export class MobileAccount {
   /** Web after-payment dialog (PA8, read-only): the after-order payment
    * method list for an unpaid order. */
   async webAfterPaymentDialog(orderId: string, orderHash?: string): Promise<unknown> {
-    if (typeof orderId !== "string" || orderId.length === 0 || orderId.length > 64) throw new Error("order_id must be a non-empty string (max 64)");
-    if (orderHash !== undefined && (typeof orderHash !== "string" || orderHash.length > 64)) throw new Error("order_hash must be a string (max 64)");
+    if (typeof orderId !== "string" || orderId.length === 0 || orderId.length > 64) throw new UserError("order_id must be a non-empty string (max 64)");
+    if (orderHash !== undefined && (typeof orderHash !== "string" || orderHash.length > 64)) throw new UserError("order_hash must be a string (max 64)");
     return this.api.webWcfStep("GetAfterPaymentDialog", { orderId, invoiceId: null, price: null, isPartialPay: false, isSwitchToCashAvailable: false, orderHash: orderHash ?? "" });
   }
 
@@ -723,10 +883,10 @@ export class MobileAccount {
    * the verified real-payment path (2026-09-06: MojePlatba → KB SSO).
    * Money movement, high-impact, one-time token. */
   async webAfterOrderPayment(payload: Record<string, unknown>, token: string): Promise<unknown> {
-    this.assertMutationToken("web_after_order_payment", token);
+    this.assertMutationToken("web_after_order_payment", token, payload);
     const orderId = requireString(payload, "order_id", 64);
     const paymentId = requireInt(payload, "payment_id");
-    if (paymentId < 1) throw new Error("payment_id must be a positive integer");
+    if (paymentId < 1) throw new UserError("payment_id must be a positive integer");
     const hash = optionalString(payload, "order_hash", 64) ?? "";
     const invoiceId = optionalString(payload, "invoice_id", 32) ?? "0";
     const price = optionalPositiveNumber(payload, "price");
@@ -736,16 +896,17 @@ export class MobileAccount {
       smsCode: null, smsId: 0, isTrusted: false,
       amountToPay: price ?? null, headerId: null, orderPaymentId: "0",
     });
-    this.pendingMutation = undefined;
     return res;
   }
 
   /** Orders family: order read (+ optional part detail). */
-  async order(orderId: string, partId?: string, userFlag = 0, initialCreated = false): Promise<unknown> {
-    if (typeof orderId !== "string" || orderId.length === 0 || orderId.length > 64) throw new Error("order_id must be a non-empty string (max 64)");
-    if (userFlag !== 0 && userFlag !== 1) throw new Error("user_flag must be 0 or 1");
-    if (partId !== undefined && (typeof partId !== "string" || partId.length === 0 || partId.length > 64)) throw new Error("part_id must be a non-empty string (max 64)");
-    const order = await this.api.userOrder(userFlag, orderId, initialCreated);
+  async order(orderId: string, partId?: string, userId?: string, initialCreated = false): Promise<unknown> {
+    if (typeof orderId !== "string" || orderId.length === 0 || orderId.length > 64) throw new UserError("order_id must be a non-empty string (max 64)");
+    if (partId !== undefined && (typeof partId !== "string" || partId.length === 0 || partId.length > 64)) throw new UserError("part_id must be a non-empty string (max 64)");
+    // Issue #60: the route segment is the numeric user id, never the 0/1 flag.
+    const uid = this.userIdFor(userId ?? this.api.userId);
+    if (uid === "0" || uid === "1") throw new UserError("user_id must be the numeric Alza user id from profile/user_data, not the old 0/1 user_flag");
+    const order = await this.api.userOrder(uid, orderId, initialCreated);
     if (partId === undefined) return { order };
     const part = await this.api.orderPart(orderId, partId);
     return { order, part };
@@ -757,86 +918,183 @@ export class MobileAccount {
    * order re-read may briefly show a "processing changes" transitional state
    * before settling to cancelled. */
   async cancelOrder(orderId: string, hash: string, partId: string, reason: number, token: string): Promise<unknown> {
-    this.assertMutationToken("cancel_order", token);
-    if (typeof orderId !== "string" || orderId.length === 0 || orderId.length > 64) throw new Error("order_id must be a non-empty string (max 64)");
-    if (typeof hash !== "string" || hash.length === 0 || hash.length > 128) throw new Error("hash must be a non-empty string (max 128)");
-    if (typeof partId !== "string" || partId.length === 0 || partId.length > 64) throw new Error("part_id must be a non-empty string (max 64)");
-    if (!Number.isInteger(reason) || reason < 0 || reason > 5) throw new Error("reason must be an integer between 0 and 5");
+    this.assertMutationToken("cancel_order", token, { order_id: orderId, hash, part_id: partId, reason });
+    if (typeof orderId !== "string" || orderId.length === 0 || orderId.length > 64) throw new UserError("order_id must be a non-empty string (max 64)");
+    if (typeof hash !== "string" || hash.length === 0 || hash.length > 128) throw new UserError("hash must be a non-empty string (max 128)");
+    if (typeof partId !== "string" || partId.length === 0 || partId.length > 64) throw new UserError("part_id must be a non-empty string (max 64)");
+    if (!Number.isInteger(reason) || reason < 0 || reason > 5) throw new UserError("reason must be an integer between 0 and 5");
     await this.api.orderCancelForm(orderId, hash, partId);
     await this.api.orderCancel(orderId, hash, partId, reason);
-    this.pendingMutation = undefined;
     return { accepted: true, order_id: orderId, part_id: partId, reason };
   }
 
   /** Reviews / complaints / subscriptions / attachments (server-provided AppAction forms). */
   async reviewSubmit(action: Record<string, unknown>, payload: Record<string, unknown>, token: string): Promise<unknown> {
-    this.assertMutationToken("review_submit", token);
+    this.assertMutationToken("review_submit", token, { action, ...payload });
     const rating = requireInt(payload, "rating");
-    if (rating < 1 || rating > 5) throw new Error("rating must be an integer between 1 and 5");
+    if (rating < 1 || rating > 5) throw new UserError("rating must be an integer between 1 and 5");
     const text = optionalString(payload, "text", 10000);
     const extra: AppActionValue[] = [{ name: "rating", value: rating, kind: "integer" }];
     if (text !== undefined) extra.push({ name: "text", value: text, kind: "text" });
     const values = payload.values;
     if (values !== undefined) {
-      if (!Array.isArray(values)) throw new Error("values must be an array of {name, value, kind?}");
+      if (!Array.isArray(values)) throw new UserError("values must be an array of {name, value, kind?}");
       extra.push(...validateTypedValues(values));
     }
-    const result = await this.executeAction(this.actionFrom(action), { token, extraValues: extra });
-    this.pendingMutation = undefined;
+    const result = await this.executeAction(this.actionFrom(action), APP_ACTION_ROUTE_POLICIES.reviewWrite, { token, extraValues: extra });
     return result;
   }
 
   async complaintClaims(action: Record<string, unknown>): Promise<unknown> {
-    return this.api.executeAppAction(this.actionFrom(action));
+    if (MobileAccount.isPlainLink(action)) return this.readUserLink(action, WARRANTY_CLAIMS_PATH, "action");
+    return this.api.executeAppAction(this.actionFrom(action), { routePolicy: APP_ACTION_ROUTE_POLICIES.claimsRead });
+  }
+
+  /** K1 typed read (issue #72): no tool emits the AppAction `complaintClaims`
+   * needs, so the list is read directly by user id + scope. */
+  async warrantyClaims(userId: string | undefined, scope: unknown = "active"): Promise<unknown> {
+    const uid = this.userIdFor(userId ?? this.api.userId);
+    if (scope !== "active" && scope !== "archive") throw new UserError("scope must be 'active' or 'archive'");
+    return this.api.warrantyClaims(uid, scope);
   }
 
   async subscriptionOverview(action: Record<string, unknown>): Promise<unknown> {
-    return this.api.executeAppAction(this.actionFrom(action));
+    if (MobileAccount.isPlainLink(action)) return this.readUserLink(action, SUBSCRIPTION_PATH, "action");
+    return this.api.executeAppAction(this.actionFrom(action), { routePolicy: APP_ACTION_ROUTE_POLICIES.subscriptionRead });
+  }
+
+  /** S1 typed read (issue #72): the navigation's `userSubscription` section, by user id. */
+  async userSubscription(userId: string | undefined): Promise<unknown> {
+    return this.api.userSubscription(this.userIdFor(userId ?? this.api.userId));
+  }
+
+  /** Issue #72: claim lists and navigation return plain HATEOAS links
+   * (`{href, appLink, enabled}`), not `form.meta.href` AppActions. This reads
+   * such a link with GET only, after pinning it to HTTPS on an Alza API host
+   * and to the user-route family the calling tool owns. */
+  private async readUserLink(link: Record<string, unknown>, family: RegExp, what: string): Promise<unknown> {
+    const href = link?.href;
+    if (typeof href !== "string" || href.length === 0 || href.length > 800) throw new UserError(`${what} must be a link object with an href (copy it verbatim from a prior response)`);
+    let u: URL;
+    try { u = new URL(href, this.api.baseUrl); } catch { throw new UserError(`${what}.href is not a valid URL`); }
+    const base = new URL(this.api.baseUrl);
+    const onAlzaHost = u.host === base.host || (USER_LINK_HOSTS.has(u.hostname) && u.port === "");
+    if (u.protocol !== "https:" || !onAlzaHost || u.username !== "" || u.password !== "") throw new UserError(`${what}.href must be an https Alza API URL (${[...USER_LINK_HOSTS].join(", ")})`);
+    if (!family.test(u.pathname)) throw new UserError(`${what}.href is outside the route family this tool reads`);
+    return this.api.request(u.toString());
+  }
+
+  private static isPlainLink(action: Record<string, unknown>): boolean {
+    return Boolean(action) && typeof action === "object" && typeof action.href === "string" && !("form" in action);
   }
 
   async subscriptionActivate(action: Record<string, unknown>, payload: Record<string, unknown>, token: string): Promise<unknown> {
-    this.assertMutationToken("subscription_activate", token);
+    this.assertMutationToken("subscription_activate", token, { action, ...payload });
     const values = payload.values;
-    if (values !== undefined && !Array.isArray(values)) throw new Error("values must be an array of {name, value, kind?}");
+    if (values !== undefined && !Array.isArray(values)) throw new UserError("values must be an array of {name, value, kind?}");
     const extra = values === undefined ? undefined : validateTypedValues(values);
-    const result = await this.executeAction(this.actionFrom(action), { token, extraValues: extra });
-    this.pendingMutation = undefined;
+    const result = await this.executeAction(this.actionFrom(action), APP_ACTION_ROUTE_POLICIES.subscriptionWrite, { token, extraValues: extra });
     return result;
   }
 
   async subscriptionUpdateInstallment(action: Record<string, unknown>, payload: Record<string, unknown>, token: string): Promise<unknown> {
-    this.assertMutationToken("subscription_update_installment", token);
+    this.assertMutationToken("subscription_update_installment", token, { action, ...payload });
     const values = payload.values;
-    if (values !== undefined && !Array.isArray(values)) throw new Error("values must be an array of {name, value, kind?}");
+    if (values !== undefined && !Array.isArray(values)) throw new UserError("values must be an array of {name, value, kind?}");
     const extra = values === undefined ? undefined : validateTypedValues(values);
-    const result = await this.executeAction(this.actionFrom(action), { token, extraValues: extra });
-    this.pendingMutation = undefined;
+    const result = await this.executeAction(this.actionFrom(action), APP_ACTION_ROUTE_POLICIES.subscriptionWrite, { token, extraValues: extra });
     return result;
   }
 
   /** Attachment upload (multipart AppAction, one-time token). */
   async uploadAttachment(action: Record<string, unknown>, payload: Record<string, unknown>, token: string): Promise<unknown> {
-    this.assertMutationToken("attachment_upload", token);
-    if (!Array.isArray(payload.files)) throw new Error("files must be an array of file parts");
+    this.assertMutationToken("attachment_upload", token, { action, ...payload });
+    if (!Array.isArray(payload.files)) throw new UserError("files must be an array of file parts");
     const fileParts = validateFileParts(payload.files as Array<Record<string, unknown>>);
     const values = payload.values;
-    if (values !== undefined && !Array.isArray(values)) throw new Error("values must be an array of {name, value, kind?}");
+    if (values !== undefined && !Array.isArray(values)) throw new UserError("values must be an array of {name, value, kind?}");
     const extra = values === undefined ? undefined : validateTypedValues(values);
-    const result = await this.executeAction(this.actionFrom(action), { token, extraValues: extra, files: fileParts });
-    this.pendingMutation = undefined;
+    const result = await this.executeAction(this.actionFrom(action), APP_ACTION_ROUTE_POLICIES.attachmentUpload, { token, extraValues: extra, files: fileParts });
     return result;
   }
 
-  prepareMutation(action: string): { action: string; confirmationToken: string } {
-    if (!(MUTATION_ACTIONS as readonly string[]).includes(action)) throw new Error(`Unknown mutation action: ${action}`);
+  /** B9a (2026-10-06): the user's watchdogs, normalised (no email in output). */
+  async watchdogList(userId: unknown, limit?: number): Promise<{ count: number; has_more: boolean; empty_message: string | null; items: WatchdogEntry[] }> {
+    const uid = this.userIdFor(userId);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) throw new UserError("limit must be an integer between 1 and 100");
+    const parsed = parseWatchdogList(await this.api.watchdogList(uid, limit));
+    return { count: parsed.items.length, has_more: parsed.hasMore, empty_message: parsed.emptyMessage, items: parsed.items };
+  }
+
+  /** B9 (2026-10-06): create a watchdog through the product's watchdog dialog
+   * (one-time token). Refuses when one already exists for the product — there
+   * is no live-verified update path, so delete-then-set is the supported flow. */
+  async watchdogSet(payload: Record<string, unknown>, token: string): Promise<Record<string, unknown>> {
+    this.assertMutationToken("watchdog_set", token, payload);
+    const uid = this.userIdFor(payload.user_id);
+    const commodityId = requireInt(payload, "commodity_id");
+    if (commodityId < 1) throw new UserError("commodity_id must be a positive integer");
+    const trackStock = payload.track_stock === undefined ? true : payload.track_stock;
+    if (typeof trackStock !== "boolean") throw new UserError("track_stock must be a boolean");
+    const maxPrice = payload.max_price === undefined || payload.max_price === null ? undefined : payload.max_price;
+    if (maxPrice !== undefined && (typeof maxPrice !== "number" || !Number.isFinite(maxPrice) || maxPrice <= 0)) throw new UserError("max_price must be a positive number (CZK incl. VAT)");
+    if (!trackStock && maxPrice === undefined) throw new UserError("nothing to watch: set track_stock true and/or max_price");
+    const dialog = parseWatchdogDialog(await this.api.watchdogDialog(uid, commodityId));
+    if (dialog.existingWatchdogId) throw new UserError(`a watchdog already exists for commodity ${commodityId} (watchdog_id ${dialog.existingWatchdogId}); delete it with watchdog_delete first, then set it again`);
+    if (!dialog.email) throw new UserError("Alza's watchdog form did not pre-fill the account email; is the session authenticated? (check account_status)");
+    if (maxPrice !== undefined && dialog.priceMax !== null && maxPrice >= dialog.priceMax) throw new UserError(`max_price must be below the current price (${dialog.priceMax} Kč)`);
+    const created = (await this.api.watchdogCreate(uid, { commodityId, email: dialog.email, isTrackingStock: trackStock, price: maxPrice ?? null })) as Record<string, unknown> | null;
+    return {
+      created: true,
+      watchdog_id: typeof created?.watchdogId === "string" ? created.watchdogId : null,
+      commodity_id: commodityId,
+      is_tracking_stock: typeof created?.isTrackingStock === "boolean" ? created.isTrackingStock : trackStock,
+      max_price: typeof created?.price === "number" ? created.price : maxPrice ?? null,
+      created_at: typeof created?.created === "string" ? created.created : null,
+      notification: "Alza emails the account's login address when the condition is met.",
+    };
+  }
+
+  /** B9b (2026-10-06): delete a watchdog by id (from watchdog_list) or by the
+   * product it watches (resolved through the dialog's deleteAction). One-time token. */
+  async watchdogDelete(payload: Record<string, unknown>, token: string): Promise<Record<string, unknown>> {
+    this.assertMutationToken("watchdog_delete", token, payload);
+    const uid = this.userIdFor(payload.user_id);
+    let watchdogId: string | undefined;
+    let commodityId: number | undefined;
+    if (payload.watchdog_id !== undefined && payload.watchdog_id !== null) {
+      if (typeof payload.watchdog_id !== "string" || !WATCHDOG_ID_RE.test(payload.watchdog_id)) throw new UserError("watchdog_id must be the UUID from watchdog_list");
+      watchdogId = payload.watchdog_id.toLowerCase();
+    } else {
+      commodityId = requireInt(payload, "commodity_id");
+      if (commodityId < 1) throw new UserError("commodity_id must be a positive integer");
+      const dialog = parseWatchdogDialog(await this.api.watchdogDialog(uid, commodityId));
+      if (!dialog.existingWatchdogId) throw new UserError(`no watchdog is set for commodity ${commodityId}`);
+      if (!WATCHDOG_ID_RE.test(dialog.existingWatchdogId)) throw new UserError("Alza's deleteAction did not carry a recognisable watchdog id; delete it by watchdog_id from watchdog_list instead");
+      watchdogId = dialog.existingWatchdogId;
+    }
+    await this.api.watchdogDelete(uid, watchdogId);
+    return { deleted: true, watchdog_id: watchdogId, ...(commodityId === undefined ? {} : { commodity_id: commodityId }) };
+  }
+
+  /** Issues a one-time token for `action`, valid for MUTATION_TOKEN_TTL_MS.
+   * With `payload`, the token is bound to it: the mutation call must carry the
+   * same arguments (the `prepare_mutation` tool always passes one). Preparing
+   * the same action again replaces that action's earlier token; tokens for
+   * other actions stay valid. */
+  prepareMutation(action: string, payload?: Record<string, unknown>): { action: string; confirmationToken: string; expiresAt: string; payloadBound: boolean } {
+    if (!(MUTATION_ACTIONS as readonly string[]).includes(action)) throw new UserError(`Unknown mutation action: ${action}`);
+    this.assertActionAllowed(action);
+    if (payload !== undefined && (payload === null || typeof payload !== "object" || Array.isArray(payload))) throw new UserError("payload must be a JSON object");
     const confirmationToken = randomBytes(24).toString("hex");
-    this.pendingMutation = { action, token: confirmationToken };
-    return { action, confirmationToken };
+    const expiresAt = Date.now() + MUTATION_TOKEN_TTL_MS;
+    this.pendingMutations.set(action, { token: confirmationToken, payloadHash: payload === undefined ? undefined : mutationPayloadHash(action, payload), expiresAt });
+    return { action, confirmationToken, expiresAt: new Date(expiresAt).toISOString(), payloadBound: payload !== undefined };
   }
 
   async mutateList(action: string, token: string, payload: Record<string, unknown>): Promise<unknown> {
-    if (!this.pendingMutation || this.pendingMutation.action !== action || this.pendingMutation.token !== token) throw new Error("Invalid or expired mutation confirmation token; call prepare_mutation again.");
-    if (!WHITELISTED_MUTATIONS.has(action)) throw new Error(`Mutation ${action} is not a whitelisted low-risk mutation; use the matching typed tool instead.`);
+    if (!WHITELISTED_MUTATIONS.has(action)) throw new UserError(`Mutation ${action} is not a whitelisted low-risk mutation; use the matching typed tool instead.`);
+    this.assertMutationToken(action, token, payload, "Invalid or expired mutation confirmation token; call prepare_mutation again.");
     validateListPayload(action, payload);
     const result = action === "create" ? await this.api.createCommodityList(payload)
       : action === "rename" ? await this.api.renameCommodityList(payload)
@@ -848,7 +1106,6 @@ export class MobileAccount {
       : action === "set_isic" ? await this.api.setIsic(payload as { isic: string })
       : action === "add_gift" ? await this.api.addGift(payload as { rangeIdsGiftCodes: Array<{ priceRangeId: number; giftCodes: string[] }> })
       : action === "add_order_service" ? await this.api.addOrderService(String(payload.orderItemId), Boolean(payload.enabled), Boolean(payload.selected))
-      : action === "set_watchdog" ? await this.api.setWatchdog(payload as { commodityId: number; email: string; isTrackingStock: boolean; price?: number })
       : action === "send_feedback" ? await this.api.sendFeedback(payload as { text: string; email?: string; info: string })
       : action === "submit_discussion" ? await this.api.submitDiscussionPost(payload as { commodityId: number; msg: string; userEmail: string; anonymous: boolean; notifications: boolean; parentPostId?: number })
       : action === "rate_discussion" ? await this.api.rateDiscussionPost(Number(payload.postId), Boolean(payload.rating))
@@ -856,21 +1113,17 @@ export class MobileAccount {
       : action === "coupon_remove" ? await this.api.deleteCoupon(String(payload.couponId))
       : action === "basket_update" ? await this.api.updateBasket(Number(payload.basket_id), Boolean(payload.flag), Boolean(payload.is_delayed_payment ?? false))
       : action === "basket_unlock" ? await this.api.unlockBasket()
-      : action === "gdpr_export" ? await this.gdprExport(payload, token)
-      : (() => { throw new Error(`Unsupported list mutation: ${action}`); })();
-    this.pendingMutation = undefined;
+      : action === "gdpr_export" ? await this.sendGdprExport(payload)
+      : (() => { throw new UserError(`Unsupported list mutation: ${action}`); })();
     return result;
   }
 
   async cart(): Promise<unknown> {
-    const info = await this.bound("cart", () => this.api.cartInfo());
-    return { info, items: await this.api.cart() };
+    return { info: await this.api.cartInfo(), items: await this.api.cart() };
   }
 
   async addToCart(code: string, quantity = 1): Promise<unknown> {
-    if (quantity < 1 || quantity > 99) throw new Error("quantity must be between 1 and 99");
-    // Probe the binding with a read first: the add itself must never run twice or anonymously.
-    await this.bound("add_to_cart", () => this.api.cartInfo());
+    if (quantity < 1 || quantity > 99) throw new UserError("quantity must be between 1 and 99");
     return this.api.addByCode(code, quantity);
   }
 
@@ -881,38 +1134,34 @@ export class MobileAccount {
     const checkoutState = await this.api.sendOrder1();
     const deliveryPaymentGroups = await this.api.deliveryPaymentGroups(selectedDeliveryOptionId);
     const preview = { cart: await this.cart(), deliveryPaymentGroups, checkoutState, confirmationToken: randomBytes(24).toString("hex") };
-    this.pending = preview;
+    this.pending = { ...preview, expiresAt: Date.now() + MUTATION_TOKEN_TTL_MS };
     return preview;
   }
 
   async submitOrder(token: string, deliveryPayment: Record<string, unknown>, userInfo: Record<string, unknown>, completeOrder: Record<string, unknown>): Promise<unknown> {
-    if (!this.pending || this.pending.confirmationToken !== token) throw new Error("Invalid or expired confirmation token; call checkout_preview again.");
+    const pending = this.pending;
+    if (!pending || typeof token !== "string" || !tokensEqual(pending.confirmationToken, token)) throw new UserError("Invalid or expired confirmation token; call checkout_preview again.");
+    // Consume before the first await (issue #56): one checkout_preview token, one submission.
+    this.pending = undefined;
+    if (Date.now() >= pending.expiresAt) throw new UserError(`The checkout token expired (tokens are valid for ${MUTATION_TOKEN_TTL_MS / 60_000} minutes); nothing was sent — call checkout_preview again.`);
     const selected = await this.api.sendOrder2(deliveryPayment);
     const user = await this.api.sendOrder3(userInfo);
     const approved = await this.api.approveOrder4();
     const finished = await this.api.finishOrder(completeOrder);
-    this.pending = undefined;
     return { selectedDeliveryPayment: selected, userInfoResult: user, approval: approved, orderFinished: finished };
   }
 }
 
-export interface AccountStatus {
-  /** A non-expired access token is loaded. */
-  authenticated: boolean;
-  visitorId: string;
-  apiBaseUrl: string;
-  /** Any access token is loaded, expired or not. */
-  tokenLoaded: boolean;
-  /** Access-token `exp` (ISO 8601), when the token is a JWT. */
-  tokenExpiresAt?: string;
-  tokenExpired?: boolean;
-  /** A refresh token is loaded, so an expired access token is renewed on the next account call. */
-  canRefresh: boolean;
-  /** Why the last refresh failed, if it did. */
-  lastRefreshError?: string;
-}
+const PDF_TEXT_MAX_CHARS = 20_000;
 
-/** Alza's anonymous-visitor shape: a top-level `user_id` of -1. */
-function isAnonymous(res: unknown): boolean {
-  return typeof res === "object" && res !== null && Number((res as Record<string, unknown>).user_id) === -1;
+/** Extract the text of a base64 PDF (deploy patch, ALZA_PDF_MODE=text). Returns
+ * undefined when the body is not a PDF, so other binaries keep their base64. */
+export async function pdfText(base64: string): Promise<{ pdfPages: number; pdfText: string; pdfTextTruncated: boolean } | undefined> {
+  const bytes = Buffer.from(base64, "base64");
+  if (bytes.subarray(0, 5).toString("latin1") !== "%PDF-") return undefined;
+  const { extractText, getDocumentProxy } = await import("unpdf");
+  const pdf = await getDocumentProxy(new Uint8Array(bytes));
+  const { totalPages, text } = await extractText(pdf, { mergePages: true });
+  const clean = text.replace(/[ \t]+\n/g, "\n").trim();
+  return { pdfPages: totalPages, pdfText: clean.slice(0, PDF_TEXT_MAX_CHARS), pdfTextTruncated: clean.length > PDF_TEXT_MAX_CHARS };
 }

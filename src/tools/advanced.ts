@@ -1,8 +1,9 @@
 import { z } from "zod";
 import { OUTPUT_SCHEMAS } from "./output-schemas.js";
 import type { MobileAccount } from "../domain/mobile-account.js";
+import { assertNotRejected } from "../infra/errors.js";
 import type { RegisterableTool, ToolDeps, ToolResult } from "./types.js";
-import { formatOrder, formatProfile, withConciseText } from "./account-format.js";
+import { formatOrder, formatOrderDocument, formatPaymentMethods, formatProfile, jsonResult, withConciseText } from "./account-format.js";
 
 function apiAccount(deps: ToolDeps): MobileAccount {
   if (!deps.mobileAccount) throw new Error("mobile API account tools are not configured");
@@ -10,10 +11,8 @@ function apiAccount(deps: ToolDeps): MobileAccount {
 }
 
 function result(value: unknown): ToolResult {
-  return {
-    content: [{ type: "text", text: JSON.stringify(value, null, 2) }],
-    structuredContent: value as Record<string, unknown>,
-  };
+  // Issue #73: the text channel is capped; structuredContent keeps the full value.
+  return jsonResult(value);
 }
 
 const jsonObject = z.record(z.string(), z.unknown());
@@ -26,9 +25,10 @@ const typedValues = z
     }),
   )
   .max(20)
-  .describe("Extra typed form values copied verbatim from the form response (payment/installment/consent fields). Omit if the form returned none.");
+  .describe("Extra typed form values copied verbatim from the form response (installment/consent fields; names containing password, token, card, payment, iban and similar are refused). Omit if the form returned none.");
 const appAction = jsonObject.describe(
-  "An AppAction object copied verbatim from a prior tool response (e.g. `profile`); it must contain form.meta.href. Never hand-craft URLs.",
+  "An AppAction object copied verbatim from a prior tool response (e.g. `profile`); it must contain form.meta.href. Never hand-craft URLs. " +
+    "Each tool only executes actions of its own route family (address, review, warranty claim, subscription, attachment); read tools are GET-only and write tools POST-only; credential, payment, order and basket-write routes and sensitive field names (password, token, card, payment, iban, ...) are always refused.",
 );
 const confirmationToken = z
   .string()
@@ -36,6 +36,9 @@ const confirmationToken = z
   .describe("One-time token from `prepare_mutation` prepared with the matching action.");
 const AUTH_PREREQ =
   "Requires a loaded mobile API access token — check `account_status` first; if none is loaded, run `auth_start`, have the user complete the browser sign-in, then `auth_exchange` with the returned code and state.";
+/** Issue #79: credential/identity mutations confirm `user_id` before sending. */
+const IDENTITY_CHECK =
+  " Before anything is sent, `user_id` is checked against the signed-in account with a fresh `user_data` read; a different id, or a session whose user id cannot be read, is refused.";
 
 export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
   const profile: RegisterableTool = {
@@ -47,9 +50,10 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
           title: "Read Alza user profile and address book",
           description:
             "Read the authenticated user's Alza profile: personal data, the delivery-address book with per-address HATEOAS actions (create/edit/delete/search), and account sections. " +
-            "Use to inspect the account, to confirm the account binding (`user_id`, email), and to obtain the `action` objects required by `address_upsert`, `address_delete`, `address_search`, `complaint_claims`, and the subscription tools. " +
+            "Use to inspect the account, to confirm the account binding (`user_id`, email), and to obtain the per-address `action` objects required by `address_upsert` and `address_delete` (present only when the account has saved addresses; `address_search` works without one). " +
+            "The numeric `user_id` is the input for the user-scoped reads (`order`, `order_archive`, `order_search`, `complaint_claims`, `subscription_overview`). " +
             AUTH_PREREQ +
-            " Read-only. Alza answers a stale or missing token with HTTP 200 and an anonymous shape (`user_id: -1`); the server refreshes the token once on that shape and otherwise returns an error telling you to re-run `auth_start`/`auth_exchange`.",
+            " Read-only. Honest caveat: with a stale or missing token the API may still answer HTTP 200 with an anonymous shape (`user_id: -1`, null email) — treat `user_id` as the binding signal, and refresh the token via `auth_start`/`auth_exchange` if it is -1.",
           inputSchema: {},
           annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["profile"],
@@ -136,7 +140,7 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
               if (v.kind === "edit" && v.address_id === undefined)
                 ctx.addIssue({ code: z.ZodIssueCode.custom, message: "address_id is required when kind=edit", path: ["address_id"] });
             }),
-          annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: true },
+          annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: true, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["address_upsert"],
         },
         async (args) => wrap("address_upsert", async () => result(await apiAccount(deps).addressUpsert(args.kind, args.action, { name: args.name, street: args.street, city: args.city, zip_code: args.zip_code, firm: args.firm, phone: args.phone, email: args.email, note: args.note, address_type: args.address_type, address_id: args.address_id }, args.confirmation_token))),
@@ -175,18 +179,18 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
         {
           title: "Search delivery addresses",
           description:
-            "Search the address database (zip/city) by following the server-provided addressSearchAction from the `profile` response. " +
-            "Use to suggest a valid address before `address_upsert`, or to verify a zip/city combination. " +
-            "Pass the `action` object verbatim from `profile` — never hand-craft it. " +
-            "Read-only; no confirmation token required (but the profile action needs a loaded access token).",
+            "Search Alza's zip/city database. Use to suggest a valid address before `address_upsert`, or to verify a zip/city combination. " +
+            "Without `action` it uses the live-verified zip-code lookup (`getZipCodes`, no token needed). " +
+            "If a `profile` response carries an `addressSearchAction`, you may pass that object verbatim as `action` instead — never hand-craft it. " +
+            "Read-only; no confirmation token required.",
           inputSchema: {
-            action: appAction,
+            action: appAction.optional().describe("Optional `addressSearchAction` copied verbatim from `profile` (it must contain form.meta.href). Omit to use the zip-code lookup."),
             query: z.string().min(1).max(50).describe("Zip or city query, e.g. '110 00' or 'Brno'."),
           },
           annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["address_search"],
         },
-        async (args) => wrap("address_search", async () => result(await apiAccount(deps).addressSearch(args.action, args.query))),
+        async (args) => wrap("address_search", async () => result(args.action ? await apiAccount(deps).addressSearch(args.action, args.query) : await apiAccount(deps).zipCitySearch(args.query))),
       );
     },
   };
@@ -208,7 +212,7 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
           annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["payment_methods"],
         },
-        async (args) => wrap("payment_methods", async () => result(await apiAccount(deps).paymentMethods(args.selected_delivery_option_id))),
+        async (args) => wrap("payment_methods", async () => withConciseText(await apiAccount(deps).paymentMethods(args.selected_delivery_option_id), formatPaymentMethods)),
       );
     },
   };
@@ -220,7 +224,7 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
         {
           title: "List after-order payment options",
           description:
-            "List the after-order payment options for an unpaid order part (mobile API getafterorderpayments). " +
+            "List the after-order payment options for an unpaid order part (mobile API getafterorderpayments). An `err:1` answer (e.g. the order does not exist) is returned as an error carrying Alza's message. " +
             "Use when the user has an unpaid order (see `order`) and wants to pay it through the mobile API; pass the returned payment id to `pay_after_order`. " +
             "Do not use for legacy web WCF orders — that path is `web_pay_after_order` (list ids via `mobile_read` operation=`web_after_payment_dialog`). " +
             AUTH_PREREQ + " Read-only.",
@@ -272,18 +276,24 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
           description:
             "Read an authenticated user's Alza order: lines, parts, milestones/tracking, and invoice document references; with `part_id`, the part detail as well. " +
             "Use to check order status, delivery tracking, or to collect the order/part ids needed by `after_order_payments`/`pay_after_order`. " +
-            "`user_flag` 0/1 selects the order scope exactly as the mobile app does. " +
-            AUTH_PREREQ + " Read-only.",
+            "Pass `user_id` — the numeric Alza user id from the `profile`/`user_data` read (`user_id` field); the read is `GET /api/users/{user_id}/v1/orders/{order_id}`. " +
+            AUTH_PREREQ + " Read-only. An `err:1` answer (e.g. unknown order) is returned as an error carrying Alza's message.",
           inputSchema: {
-            order_id: z.string().min(1).max(64).describe("The order id to read."),
+            order_id: z.string().min(1).max(64).describe("The order id to read (e.g. from `order_archive`/`order_search`)."),
             part_id: z.string().min(1).max(64).optional().describe("Order part id for the part detail read. Omit for the whole order."),
-            user_flag: z.union([z.literal(0), z.literal(1)]).default(0).describe("Order scope selector, 0/1, exactly as the mobile app sends it. Default 0."),
+            user_id: z.string().regex(/^\d{1,16}$/).describe("Numeric Alza user id (the `user_id` field of the `profile`/`user_data` response)."),
             initial_created: z.boolean().default(false).describe("Include the initial-creation view of the order. Default false."),
           },
           annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["order"],
         },
-        async (args) => wrap("order", async () => withConciseText(await apiAccount(deps).order(args.order_id, args.part_id, args.user_flag, args.initial_created), formatOrder)),
+        async (args) => wrap("order", async () => {
+          const out = (await apiAccount(deps).order(args.order_id, args.part_id, args.user_id, args.initial_created)) as { order?: unknown; part?: unknown };
+          // Issue #79: a nested `err:1` envelope is a failed read, reported as isError with Alza's msg.
+          assertNotRejected(out.order);
+          assertNotRejected(out.part);
+          return withConciseText(out, formatOrder);
+        }),
       );
     },
   };
@@ -348,16 +358,19 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
         {
           title: "List warranty claims",
           description:
-            "List the account's active warranty claims by following the server-provided warranty-claims action (activeWarrantyClaimsAction / showActiveWarrantyClaimsAction) from authenticated navigation or order detail. " +
-            "Use to show the user their open claims before filing or attaching evidence (see `upload_attachment`). " +
-            "Pass the `action` object verbatim — never hand-craft it. Read-only.",
+            "List the account's warranty claims (row K1): `GET /api/users/{user_id}/v1/warrantyClaims/{scope}` — `scope` `active` (default) or `archive`. " +
+            "Use to show the user their claims before filing or attaching evidence (see `upload_attachment`); each claim's `detailAction` goes to `claim_detail`. " +
+            "Pass `user_id` (the numeric id from `profile`). Alternatively pass a warranty-claims link or AppAction verbatim from a prior response as `action`. " +
+            AUTH_PREREQ + " Read-only.",
           inputSchema: {
-            action: appAction,
+            user_id: z.string().regex(/^\d{1,16}$/).optional().describe("Numeric Alza user id (the `user_id` field of the `profile`/`user_data` response). Required unless `action` is given."),
+            scope: z.enum(["active", "archive"]).default("active").describe("Which claim list to read: 'active' (open claims, default) or 'archive' (closed claims)."),
+            action: jsonObject.optional().describe("Optional: a warranty-claims link (`{href}`) or AppAction copied verbatim from a prior response. Omit to use `user_id` + `scope`."),
           },
           annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["complaint_claims"],
         },
-        async (args) => wrap("complaint_claims", async () => result(await apiAccount(deps).complaintClaims(args.action))),
+        async (args) => wrap("complaint_claims", async () => result(args.action ? await apiAccount(deps).complaintClaims(args.action) : await apiAccount(deps).warrantyClaims(args.user_id, args.scope))),
       );
     },
   };
@@ -369,16 +382,19 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
         {
           title: "Read AlzaSubscription overview",
           description:
-            "Read the AlzaSubscription overview (phases, savings, trial settings) by following the server-provided subscriptionAction from the account menu or authenticated navigation. " +
+            "Read the account's subscription section — the resource Alza's authenticated navigation links as `userSubscription` (`GET https://webapi.alza.cz/api/users/{user_id}/v1/subscription?country=CZ`). " +
             "Use to show the user their subscription state before `subscription_activate` or `subscription_update_installment`. " +
-            "Pass the `action` object verbatim — never hand-craft it. Read-only.",
+            "Caveat: the link is observed live but its response has not been verified yet, so treat the returned shape as unverified (row S1). " +
+            "Pass `user_id` (the numeric id from `profile`), or pass the `userSubscription` link / an AppAction verbatim as `action`. " +
+            AUTH_PREREQ + " Read-only.",
           inputSchema: {
-            action: appAction,
+            user_id: z.string().regex(/^\d{1,16}$/).optional().describe("Numeric Alza user id (the `user_id` field of the `profile`/`user_data` response). Required unless `action` is given."),
+            action: jsonObject.optional().describe("Optional: the `userSubscription` link (`{href}`) or an AppAction copied verbatim from a prior response. Omit to use `user_id`."),
           },
           annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["subscription_overview"],
         },
-        async (args) => wrap("subscription_overview", async () => result(await apiAccount(deps).subscriptionOverview(args.action))),
+        async (args) => wrap("subscription_overview", async () => result(args.action ? await apiAccount(deps).subscriptionOverview(args.action) : await apiAccount(deps).userSubscription(args.user_id))),
       );
     },
   };
@@ -439,7 +455,7 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
           title: "Place an order (legacy web WCF — working path)",
           description:
             "Place an order through the live-verified legacy web WCF checkout pipeline (EShopService.svc: SaveOrder2 → SaveOrder3 → SaveAndConfirmOrder2 with the documented AlzaPlus 113-gate retry → CheckOrder4 → SendOrder4). " +
-            "This is the currently-working order-submission path — the mobile `place_order` (sendOrder3) returns HTTP 500 (docs/gap-analysis.md G1/G5). " +
+            "This is the currently-working order-submission path — the mobile `place_order` (sendOrder3) returns HTTP 500 (https://github.com/lukabudik/alza-mcp-community/blob/main/docs/gap-analysis.md G1/G5). " +
             "Cart note (live-verified 2026-09-26): this submits whatever is in the cart populated by `add_to_cart` (mobile `restservice.svc/v2/basket/add`) — NOT the separate HATEOAS cart from `web_add_to_cart`. Neither `add_to_cart` nor `delivery_options` actually require login despite their usual auth prerequisite (falls back to an anonymous visitor-keyed cart) — this whole chain works anonymously end to end. " +
             "Typed inputs only: `delivery_id`/`delivery_group_id` from `delivery_options`, `parcel_shop_id` from `web_pickup_places` (using the `orderId`/`groupId` parsed from `delivery_options`' AlzaBox `deliveryOption.href` — see `web_pickup_places`'s description), `payment_id` from `delivery_options`' payment groups, plus the contact/address block. " +
             "High-impact, money-relevant: creates a real Alza order — use only with explicit user confirmation, with a one-time token from `prepare_mutation` (action=`web_place_order`). " +
@@ -518,7 +534,7 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
                   part_name: z.string().min(1).max(64).describe("Form part name from the form response."),
                   file_name: z.string().min(1).max(200).describe("Original file name, e.g. \"damage-1.jpg\"."),
                   mime_type: z.string().max(64).optional().describe("MIME type, e.g. \"image/jpeg\" (whitelisted image types only)."),
-                  data_url: z.string().startsWith("data:").describe("Full base64 data URL, e.g. \"data:image/jpeg;base64,...\"."),
+                  data_url: z.string().regex(/^data:/, "must start with \"data:\"").describe("Full base64 data URL, e.g. \"data:image/jpeg;base64,...\"."),
                 }),
               )
               .min(1)
@@ -573,11 +589,12 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
             user_id: z.string().regex(/^\d{1,16}$/).describe("Numeric Alza user id (the `user_id` field of the `profile`/`user_data` response)."),
             hide_cancelled_orders: z.boolean().optional().describe("The app's 'Skrýt zrušené' (hide cancelled orders) toggle. Default false — cancelled orders are included."),
             limit: z.number().int().min(1).max(100).optional().describe("Page size (server default 10). Use `paging.next` for the next page."),
+            offset: z.number().int().min(0).optional().describe("Number of orders to skip (the `offset` of `paging.next`). Default 0."),
           },
           annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["order_archive"],
         },
-        async (args) => wrap("order_archive", async () => result(await apiAccount(deps).orderArchive({ user_id: args.user_id, hide_cancelled_orders: args.hide_cancelled_orders, limit: args.limit }))),
+        async (args) => wrap("order_archive", async () => result(await apiAccount(deps).orderArchive({ user_id: args.user_id, hide_cancelled_orders: args.hide_cancelled_orders, limit: args.limit, offset: args.offset }))),
       );
     },
   };
@@ -636,12 +653,13 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
         {
           title: "Read a warranty claim detail",
           description:
-            "Read the detail of a single warranty claim/complaint (row K2) by executing that claim's `detailAction`, copied verbatim from a `complaint_claims` list response. " +
+            "Read the detail of a single warranty claim/complaint (row K2) by following that claim's `detailAction`, copied verbatim from a `complaint_claims` list response. " +
             "Use to show the full claim state, message banners, and complaint items for one claim. " +
-            "Pass the `action` object verbatim — never hand-craft it. Read-only (no token). " +
+            "Pass the `action` object verbatim — never hand-craft it; plain links (`{href}`) must point at the account's `.../v1/warrantyClaims/...` routes. " +
+            "Read-only; no confirmation token. " +
             AUTH_PREREQ,
           inputSchema: {
-            action: appAction,
+            action: jsonObject.describe("The claim's `detailAction` copied verbatim from `complaint_claims`: a link `{href, appLink?}` or an AppAction with form.meta.href."),
           },
           annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["claim_detail"],
@@ -660,8 +678,8 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
           description:
             "Download an order invoice or document (row OR10) by following the server-provided `self.href` of a `Document`/`Attachment` object copied verbatim from a prior MCP response (e.g. the `documents[]` entries of `order_search` results or an order detail). " +
             "The href is origin-validated to Alza's host family (invoices serve from `pdf.alza.cz`) — no arbitrary URLs. " +
-            "Returns the content as UTF-8 `text` (JSON/XML/text) or `base64` (PDF/binary), with `contentType` and `byteLength` (max 8 MiB). " +
-            "When the server runs with ALZA_PDF_MODE=text, PDFs come back as extracted `pdfText` (plus `pdfPages`) instead of base64; `href` is always returned so another tool can fetch and attach the original file. " +
+            "Returns the content in structuredContent as UTF-8 `text` (JSON/XML/text) or `base64` (PDF/binary), with `contentType` and `byteLength` (max 8 MiB); the text reply carries only the metadata (plus a capped preview of text documents), never the base64 body. " +
+            "When the server runs with ALZA_PDF_MODE=text, a PDF comes back as extracted `pdfText` (plus `pdfPages`) instead of base64; `href` is always returned. " +
             "Read-only; no token required. " +
             "Example: `order_document({document: {name: 'Faktura', self: {href: 'https://pdf.alza.cz/Apps/pdfdoc.asp?d=…'}}})`.",
           inputSchema: {
@@ -676,7 +694,7 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
           annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["order_document"],
         },
-        async (args) => wrap("order_document", async () => result(await apiAccount(deps).orderDocument(args.document))),
+        async (args) => wrap("order_document", async () => withConciseText(await apiAccount(deps).orderDocument(args.document), formatOrderDocument)),
       );
     },
   };
@@ -691,7 +709,7 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
           title: "Change the account password",
           description:
             "Change the Alza account password (row A14, `POST /v2/account/password`): submit the current password and the new password twice (new + confirm). " +
-            "Credential mutation: requires a one-time token from `prepare_mutation` (action=`change_password`). " +
+            "Credential mutation: requires a one-time token from `prepare_mutation` (action=`change_password`). " + IDENTITY_CHECK +
             "Side effect: on success Alza logs the user out of every device — the current access token stops working, so re-run `auth_start`/`auth_exchange` with the new password.",
           inputSchema: {
             user_id: z.string().regex(/^\d{1,16}$/).describe("Numeric Alza user id (from the `profile`/`user_data` read)."),
@@ -700,7 +718,7 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
             new_password_confirm: z.string().min(8).max(64).describe("New password again (must match `new_password`)."),
             confirmation_token: confirmationToken,
           },
-          annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: true },
+          annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: true, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["change_password"],
         },
         async (args) => wrap("change_password", async () => result(await apiAccount(deps).changePassword({ user_id: args.user_id, old_password: args.old_password, new_password: args.new_password, new_password_confirm: args.new_password_confirm }, args.confirmation_token))),
@@ -717,13 +735,13 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
           description:
             "Turn SMS two-factor on or off (row A15, `PATCH /v1/account` → `/2faEnabled`): `enabled=true` to activate, `false` to deactivate. " +
             "2FA sends a code by SMS to the account's contact phone, so set the phone first if it is wrong. " +
-            "Requires a one-time token from `prepare_mutation` (action=`two_factor_set`).",
+            "Requires a one-time token from `prepare_mutation` (action=`two_factor_set`). " + IDENTITY_CHECK,
           inputSchema: {
             user_id: z.string().regex(/^\d{1,16}$/).describe("Numeric Alza user id (from the `profile`/`user_data` read)."),
             enabled: z.boolean().describe("true to enable 2FA, false to disable it."),
             confirmation_token: confirmationToken,
           },
-          annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false, openWorldHint: true },
+          annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: true, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["two_factor_set"],
         },
         async (args) => wrap("two_factor_set", async () => result(await apiAccount(deps).twoFactorSet({ user_id: args.user_id, enabled: args.enabled }, args.confirmation_token))),
@@ -739,14 +757,14 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
           title: "Change the contact phone number",
           description:
             "Change the account's contact phone number (row A16, `PATCH /v1/account` → `/phone`): the number that receives pickup codes and 2FA SMS. " +
-            "Requires a one-time token from `prepare_mutation` (action=`phone_change`). " +
+            "Requires a one-time token from `prepare_mutation` (action=`phone_change`). " + IDENTITY_CHECK +
             "Side effect: the new number becomes the SMS destination for the account.",
           inputSchema: {
             user_id: z.string().regex(/^\d{1,16}$/).describe("Numeric Alza user id (from the `profile`/`user_data` read)."),
             phone: z.string().min(6).max(20).describe("New phone in international form, e.g. '+420777123456'."),
             confirmation_token: confirmationToken,
           },
-          annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false, openWorldHint: true },
+          annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: true, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["phone_change"],
         },
         async (args) => wrap("phone_change", async () => result(await apiAccount(deps).phoneChange({ user_id: args.user_id, phone: args.phone }, args.confirmation_token))),
@@ -762,13 +780,13 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
           title: "Change the contact email",
           description:
             "Change the account's contact email (row A16 bonus, `PATCH /v1/account` → `/email`): the address that receives invoices and order/claim notifications. " +
-            "Requires a one-time token from `prepare_mutation` (action=`email_change`).",
+            "Requires a one-time token from `prepare_mutation` (action=`email_change`). " + IDENTITY_CHECK,
           inputSchema: {
             user_id: z.string().regex(/^\d{1,16}$/).describe("Numeric Alza user id (from the `profile`/`user_data` read)."),
             email: z.string().min(3).max(100).describe("New contact email address."),
             confirmation_token: confirmationToken,
           },
-          annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false, openWorldHint: true },
+          annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: true, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["email_change"],
         },
         async (args) => wrap("email_change", async () => result(await apiAccount(deps).emailChange({ user_id: args.user_id, email: args.email }, args.confirmation_token))),
@@ -786,7 +804,7 @@ export function createAdvancedTools(deps: ToolDeps): RegisterableTool[] {
             "Delete the Alza account and its personal data (row A18, `DELETE /v1/account` with `acknowledgeAndDelete`). " +
             "Irreversible: the account, invoices, e-library, and claims are removed. " +
             "Use only on a disposable account with the user's explicit double confirmation — never the standing E2E account. " +
-            "Requires a one-time token from `prepare_mutation` (action=`delete_account`).",
+            "Requires a one-time token from `prepare_mutation` (action=`delete_account`). " + IDENTITY_CHECK,
           inputSchema: {
             user_id: z.string().regex(/^\d{1,16}$/).describe("Numeric Alza user id to delete (from the `profile`/`user_data` read)."),
             confirmation_token: confirmationToken,

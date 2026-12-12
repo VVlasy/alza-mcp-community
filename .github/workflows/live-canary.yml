@@ -14,7 +14,15 @@ name: Live canary
 # runners (Azure, AS8075) an interactive "potvrďte, že jste z masa a kostí"
 # challenge — HTTP 403, cf-mitigated: challenge — that never clears, with
 # headless-shell, headed Chromium or headed Google Chrome alike. On
-# `ubuntu-latest` the canary therefore only reports the block. To get a real
+# `ubuntu-latest` the canary therefore only reports the block. Re-tested
+# 2026-10-07 (run 37578987022): the `curl_cffi` Chrome-fingerprint sidecar gets
+# the same 403 challenge from the runner, and so do curl_cffi, headless and
+# headed Chromium after routing the runner through Cloudflare WARP. The block
+# is on the egress IP's reputation, not the client fingerprint. Two fixes: a
+# self-hosted runner (CANARY_RUNS_ON, below) or an ALZA_PROXY_URL repository
+# secret pointing at a residential/office HTTP(S) or SOCKS5 proxy, which the
+# browser and the curl_cffi sidecar both use. A third option that needs neither:
+# run scripts/local-canary.sh from a home/office machine (docs/live-canary-local.md). To get a real
 # signal, register a self-hosted runner on a residential/office IP and set the
 # repository variable CANARY_RUNS_ON to its label (e.g. `self-hosted`). This is
 # a public repo: read GitHub's self-hosted runner security notes first (a fork
@@ -35,20 +43,29 @@ concurrency:
 
 jobs:
   canary:
-    runs-on: ${{ vars.CANARY_RUNS_ON || 'ubuntu-latest' }}
+    # Pinned to 24.04: ubuntu-latest is now 26.04, where Playwright ~1.59 cannot install
+    # chromium-headless-shell (#130). Move back once Playwright is bumped past that.
+    runs-on: ${{ vars.CANARY_RUNS_ON || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
 
-      # postinstall (scripts/postinstall.cjs) downloads chromium headless-shell.
+      # postinstall (scripts/postinstall.cjs) is a no-op in this repository's own
+      # checkout, so set up the runtime helpers explicitly.
       - run: npm ci
+      - run: npx playwright install chromium --only-shell
+      - run: npm run setup:cf
 
       - name: Run live checks
         id: validate
+        env:
+          # Optional residential/office proxy (repository secret). GitHub-hosted
+          # runner IPs are challenged by Alza's Cloudflare whatever the client.
+          ALZA_PROXY_URL: ${{ secrets.ALZA_PROXY_URL }}
         run: |
           set +e
           npm run validate:api -- --markdown "$RUNNER_TEMP/canary.md" 2>&1 | tee "$RUNNER_TEMP/canary.log"

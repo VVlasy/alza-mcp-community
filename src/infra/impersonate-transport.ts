@@ -32,8 +32,15 @@ export interface CfRequest {
   headers?: Record<string, string>;
   body?: Buffer | string | null;
   timeoutMs?: number;
+  /** Default true. False returns a 3xx as-is (status + `location`) instead of
+   * following it, like fetch's `redirect: "manual"`. */
+  followRedirects?: boolean;
 }
 
+/** The request was never handed to the sidecar (disabled, dead, or failed to
+ * spawn), so it provably did not reach Alza and may be sent another way. Any
+ * other failure (timeout, a curl error, the sidecar exiting mid-request) is
+ * ambiguous: the request may already have been sent. */
 export class TransportUnavailableError extends Error {
   constructor(reason: string) {
     super(`Chrome-fingerprint transport unavailable: ${reason}`);
@@ -47,14 +54,20 @@ interface Pending {
   timer: NodeJS.Timeout;
 }
 
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
-/** Candidate interpreters, in priority order (first that imports curl_cffi wins). */
-export function candidatePythons(): string[] {
+/** Candidate interpreters, in priority order (first that imports curl_cffi wins).
+ * `platform` is injectable for tests; Windows venvs use Scripts\\python.exe and
+ * the system interpreter is `python` (or the `py` launcher), not `python3`. */
+export function candidatePythons(platform: NodeJS.Platform = process.platform): string[] {
+  const win = platform === "win32";
   const cands: string[] = [];
   if (process.env.ALZA_CF_PYTHON) cands.push(process.env.ALZA_CF_PYTHON);
-  cands.push(path.join(repoRoot, ".venv-cf", "bin", "python"));
-  cands.push("python3");
+  cands.push(
+    win ? path.win32.join(repoRoot, ".venv-cf", "Scripts", "python.exe") : path.join(repoRoot, ".venv-cf", "bin", "python"),
+  );
+  if (win) cands.push("python", "py");
+  else cands.push("python3");
   return [...new Set(cands)];
 }
 
@@ -73,7 +86,10 @@ export class ImpersonateTransport {
   private lineBuf = "";
   private dead = false;
   private spawnPromise: Promise<boolean> | null = null;
+  /** Child spawned but not yet confirmed ready — close() must still kill it. */
+  private starting: ChildProcess | null = null;
   private stderrTail = "";
+  private closed = false;
 
   constructor(
     private readonly opts: {
@@ -105,6 +121,7 @@ export class ImpersonateTransport {
       for (const py of candidatePythons()) {
         if (!(await verifyPython(py))) continue;
         const child = spawn(py, [this.scriptPath], { stdio: ["pipe", "pipe", "pipe"] });
+        this.starting = child;
         this.wire(child);
         // Give it a moment to self-destruct on import failure.
         await new Promise((r) => setTimeout(r, 400));
@@ -112,12 +129,18 @@ export class ImpersonateTransport {
           log.warn("cf-transport: sidecar exited at startup", { py, code: child.exitCode, stderr: this.stderrTail.slice(-300) });
           continue;
         }
+        if (this.closed) {
+          // close() ran while we were spawning — do not leak the child.
+          child.kill();
+          return false;
+        }
         this.child = child;
         log.info("cf-transport: sidecar ready", { py, pid: child.pid });
         return true;
       }
       this.dead = true;
       log.warn("cf-transport: no interpreter with curl_cffi found (run scripts/ensure-cf-venv.sh)");
+      log.info("cf-transport: to create the curl_cffi venv without bash, run: npx -y alza-mcp-community --setup-cf");
       return false;
     })();
     return this.spawnPromise;
@@ -138,11 +161,11 @@ export class ImpersonateTransport {
     });
     child.on("error", (err) => {
       log.warn("cf-transport: child error", { error: String(err) });
-      this.killAll(new TransportUnavailableError(String(err)));
+      this.killAll(String(err));
     });
     child.on("exit", (code) => {
       log.warn("cf-transport: sidecar exited", { code });
-      this.killAll(new TransportUnavailableError(`sidecar exited (${code})`));
+      this.killAll(`sidecar exited (${code})`);
     });
   }
 
@@ -170,11 +193,13 @@ export class ImpersonateTransport {
     });
   }
 
-  private killAll(err: Error): void {
+  /** In-flight requests were already written to the sidecar, so they fail with
+   * an ambiguous error, never TransportUnavailableError (see its doc). */
+  private killAll(reason: string): void {
     this.dead = true;
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);
-      p.reject(err);
+      p.reject(new Error(`cf-transport: ${reason} while a request was in flight`));
     }
     this.pending.clear();
   }
@@ -195,6 +220,7 @@ export class ImpersonateTransport {
         body: bodyB64,
         impersonate: this.opts.profile ?? "chrome",
         timeoutMs: req.timeoutMs ?? this.opts.timeoutMs ?? 60_000,
+        followRedirects: req.followRedirects !== false,
       }) + "\n";
     return new Promise<CfResponse>((resolve, reject) => {
       const timeoutMs = req.timeoutMs ?? this.opts.timeoutMs ?? 60_000;
@@ -214,9 +240,12 @@ export class ImpersonateTransport {
   }
 
   close(): void {
-    this.killAll(new TransportUnavailableError("transport closed"));
+    this.closed = true;
+    this.killAll("transport closed");
     this.child?.kill();
+    this.starting?.kill();
     this.child = null;
+    this.starting = null;
   }
 }
 
@@ -268,12 +297,19 @@ export class CfResponseAdapter {
 /** fetch(url, init) via the sidecar. Satisfies both
  * `MobileApiOptions.httpFetch` and `AppActionExecutorOptions.fetchImpl`
  * (the minimal FetchLike contract in app-action.ts).
- * Non-string bodies (FormData/Blob/streams — e.g. multipart upload actions)
- * stay on the native fetch path: the sidecar speaks raw base64 bytes. */
+ * Opaque bodies (FormData/Blob/streams — e.g. multipart upload actions) stay on
+ * the native fetch path: the sidecar speaks raw base64 bytes. `URLSearchParams`
+ * is not opaque — it serialises losslessly to the urlencoded string the sidecar
+ * already sends, and it is what every OAuth token request uses, so routing it to
+ * native fetch would silently put those requests back behind the bot wall. */
 export function cfFetch(transport: ImpersonateTransport) {
   return async (input: string | URL | Request, init: RequestInit = {}): Promise<CfResponseAdapter | Response> => {
     const body = init.body;
-    if (body != null && typeof body !== "string") {
+    const sidecarBody =
+      typeof body === "string" ? body
+      : body instanceof URLSearchParams ? body.toString()
+      : null;
+    if (body != null && sidecarBody === null) {
       return fetch(String(input), init);
     }
     const headers: Record<string, string> = {};
@@ -289,7 +325,11 @@ export function cfFetch(transport: ImpersonateTransport) {
       url: String(input),
       method: init.method,
       headers,
-      body: (typeof body === "string" ? body : null),
+      body: sidecarBody,
+      // redirect:"manual" must reach the caller's own redirect checks (the
+      // AppAction route guards, the document host allowlist); following in the
+      // sidecar would replay the body and bearer token to an unchecked target.
+      followRedirects: init.redirect !== "manual",
     });
     return new CfResponseAdapter(res);
   };

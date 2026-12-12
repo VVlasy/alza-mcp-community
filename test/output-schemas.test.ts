@@ -1,4 +1,5 @@
 import { Catalog } from "../src/domain/catalog.js";
+import { AlzaBrowser } from "../src/infra/browser.js";
 import { describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -28,9 +29,9 @@ async function clientAndServer() {
 }
 
 describe("per-tool outputSchema (N-1)", () => {
-  it("covers all 54 tools in the shared map", () => {
+  it("covers all 63 tools in the shared map", () => {
     const names = Object.keys(OUTPUT_SCHEMAS);
-    expect(names).toHaveLength(54);
+    expect(names).toHaveLength(63);
     for (const n of names) expect(OUTPUT_SCHEMAS[n]).toBeTruthy();
   });
 
@@ -38,7 +39,7 @@ describe("per-tool outputSchema (N-1)", () => {
     const { client, built } = await clientAndServer();
     try {
       const res = await client.listTools();
-      expect(res.tools).toHaveLength(56); // 54 domain tools + list_toolsets + set_toolset
+      expect(res.tools).toHaveLength(66); // 63 domain tools + list_toolsets + set_toolset + report_issue
       for (const t of res.tools) {
         const os = t.outputSchema as Record<string, unknown> | undefined;
         expect(os, `missing outputSchema on ${t.name}`).toBeTruthy();
@@ -58,7 +59,8 @@ describe("per-tool outputSchema (N-1)", () => {
       const os = res.tools.find((t) => t.name === "mobile_read")!.outputSchema as Record<string, unknown>;
       const props = os.properties as Record<string, unknown>;
       expect(Object.keys(props)).toEqual(expect.arrayContaining(["err", "msg", "data"]));
-      expect(os.additionalProperties).toBe(true);
+      // Zod 3 emits `true`, Zod 4 `{}`: both allow any extra key.
+      expect([true, {}]).toContainEqual(os.additionalProperties);
       expect(String(os.description)).toContain("err 0/1/113");
     } finally {
       await client.close();
@@ -74,8 +76,46 @@ describe("per-tool outputSchema (N-1)", () => {
       const sc = call.structuredContent as Record<string, unknown>;
       expect(sc.authenticated).toBe(false);
       expect(typeof sc.apiBaseUrl).toBe("string");
+      // ALZA_WEB_SESSION_FILE=none in tests: no web session, no page load.
+      expect(sc.webSession).toEqual({ state: "disabled", priceScope: "public" });
       expect((call.content as { type: string; text: string }[])[0].type).toBe("text");
     } finally {
+      await client.close();
+      await built.close();
+    }
+  });
+
+  it("reports an expired web sign-in in account_status, with the command that renews it", async () => {
+    const status = vi.spyOn(AlzaBrowser.prototype, "webSessionStatus").mockResolvedValue({ state: "signed_out", savedAt: "2026-11-18T07:00:00.000Z", checkedAt: "2026-11-18T09:00:00.000Z" });
+    const { client, built } = await clientAndServer();
+    try {
+      const call = await client.callTool({ name: "account_status", arguments: {} });
+      expect(call.isError).toBeFalsy();
+      const ws = (call.structuredContent as { webSession: Record<string, unknown> }).webSession;
+      expect(ws).toMatchObject({ state: "signed_out", priceScope: "public", savedAt: "2026-11-18T07:00:00.000Z" });
+      expect(ws.loginCommand).toMatch(/--login$/);
+      expect(status).toHaveBeenCalledWith({ check: true });
+    } finally {
+      status.mockRestore();
+      await client.close();
+      await built.close();
+    }
+  });
+
+  it("marks catalog prices public, through SDK output validation, once the web sign-in expired", async () => {
+    const state = vi.spyOn(AlzaBrowser.prototype, "signInState", "get").mockReturnValue("signed_out");
+    const product = vi.spyOn(Catalog.prototype, "getProduct").mockResolvedValue({ code: "TEST0001", id: 1, name: "Example", url: "https://www.alza.cz/x-d1.htm", price: 1000, currency: "CZK" });
+    const { client, built } = await clientAndServer();
+    try {
+      const call = await client.callTool({ name: "get_product", arguments: { code: "TEST0001" } });
+      expect(call.isError).toBeFalsy();
+      expect(call.structuredContent).toMatchObject({ signedIn: false, priceScope: "public", product: { price: 1000 } });
+      expect((call.structuredContent as { loginCommand: string }).loginCommand).toMatch(/--login$/);
+      const texts = (call.content as { type: string; text: string }[]).map((c) => c.text);
+      expect(texts[0]).toMatch(/^WARNING: the saved alza\.cz sign-in \(--login\) has expired/);
+    } finally {
+      state.mockRestore();
+      product.mockRestore();
       await client.close();
       await built.close();
     }
@@ -113,7 +153,7 @@ describe("per-tool outputSchema (N-1)", () => {
   it("accepts the typed shapes (auth_start, prepare_mutation, checkout_preview, web_pickup_places, catalog)", () => {
     const S = OUTPUT_SCHEMAS;
     expect(S.auth_start.safeParse({ authorizationUrl: "https://login.alza.cz/…", state: "abc" }).success).toBe(true);
-    expect(S.prepare_mutation.safeParse({ action: "address_delete", confirmationToken: "hex24" }).success).toBe(true);
+    expect(S.prepare_mutation.safeParse({ action: "address_delete", confirmationToken: "hex24", expiresAt: "2026-10-07T12:05:00.000Z", payloadBound: true }).success).toBe(true);
     expect(S.checkout_preview.safeParse({ cart: { err: 0 }, deliveryPaymentGroups: {}, checkoutState: {}, confirmationToken: "hex24" }).success).toBe(true);
     expect(S.web_pickup_places.safeParse({ form: {}, places: [] }).success).toBe(true);
     expect(

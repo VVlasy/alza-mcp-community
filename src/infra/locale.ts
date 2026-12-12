@@ -1,3 +1,5 @@
+import { ConfigurationError } from "./errors.js";
+
 export interface Locale {
   baseUrl: string;
   acceptLanguage: string;
@@ -47,16 +49,45 @@ const LOCALES: Record<string, Locale> = {
 const DEFAULT_BASE_URL = "https://www.alza.cz";
 
 export function resolveLocale(baseUrl?: string): Locale {
-  const url = (baseUrl ?? process.env.ALZA_BASE_URL ?? DEFAULT_BASE_URL).replace(/\/$/, "");
+  // An empty value means "not set": MCP hosts substitute optional user settings as
+  // empty strings (e.g. a cleared `base_url` in the Claude Desktop .mcpb settings).
+  const pick = (v: string | undefined) => (v && v.trim() ? v.trim() : undefined);
+  const url = (pick(baseUrl) ?? pick(process.env.ALZA_BASE_URL) ?? DEFAULT_BASE_URL).replace(/\/$/, "");
   const locale = LOCALES[url];
   if (!locale) {
-    throw new Error(
-      `Unsupported ALZA_BASE_URL: ${url}. Supported: ${Object.keys(LOCALES).join(", ")}`
+    throw new ConfigurationError(
+      `Unsupported ALZA_BASE_URL: ${redactUrl(url)}. Supported: ${Object.keys(LOCALES).join(", ")}`
     );
   }
   return locale;
 }
 
+/** The storefront locale whose origin matches `url`, or undefined for any other host
+ * (e.g. `m.alza.cz` or a test base). Never throws. */
+export function findLocale(url: string): Locale | undefined {
+  try {
+    return LOCALES[new URL(url).origin];
+  } catch {
+    return undefined;
+  }
+}
+
+/** The primary language tag of an Accept-Language value, e.g. "sk-SK" for
+ * "sk-SK,sk;q=0.9,en;q=0.8" (browser context locale, OAuth `culture`). */
+export function cultureOf(acceptLanguage: string): string {
+  return acceptLanguage.split(",")[0]?.trim() || "cs-CZ";
+}
+
 export function listSupportedLocales(): string[] {
   return Object.keys(LOCALES);
+}
+
+/** Origin + path only: never echo userinfo, query or fragment of a configured URL. */
+function redactUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    return `${u.protocol}//${u.host}${u.pathname === "/" ? "" : u.pathname}`.slice(0, 80);
+  } catch {
+    return "<not a valid URL>";
+  }
 }

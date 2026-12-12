@@ -18,15 +18,15 @@ boundary (no new transports, typed + validated + one-time-token flows only).
   (113-gate retry) → CheckOrder4 → SendOrder4`), live-verified twice
   (2026-09-06 real order + 2026-09-08 re-checks). It is *documented* (O11,
   W16, PA8–PA10) but **not exposed as a typed tool** — the mobile typed
-  `alza_place_order` is blocked at `sendOrder3` (HTTP 500, G3). Same for the
+  `place_order` is blocked at `sendOrder3` (HTTP 500, G3). Same for the
   after-order payment: the web `CreateAfterPayment` (PA9) executed a real
   payment (MojePlatba → KB SSO) but is documented-only.
 - **Why P0:** this is the difference between "MCP can talk about orders" and
   "MCP can place and pay for a real order end-to-end through typed,
   validated, token-guarded tools."
 - **Implementation (task 6):**
-  - `alza_web_place_order` (high-impact, one-time token from
-    `alza_prepare_mutation`): explicit inputs — delivery group/delivery/
+  - `web_place_order` (high-impact, one-time token from
+    `prepare_mutation`): explicit inputs — delivery group/delivery/
     parcel-shop, payment method, user-info block (validated subset of the
     O11 `SaveOrder3` DTO: name, street, city, zip, phone, email,
     countryId), consents. Server-side flow: `SaveOrder2` (with
@@ -35,11 +35,11 @@ boundary (no new transports, typed + validated + one-time-token flows only).
     `ErrorLevel:113`, the documented AlzaPlus promo gate) → `CheckOrder4` →
     `SendOrder4`; returns the created order id + `GetOrderDetailAction`
     hash link.
-  - `alza_web_pay_after_order` (high-impact, one-time token):
+  - `web_pay_after_order` (high-impact, one-time token):
     `GetAfterPaymentDialog` (method list, read) + `CreateAfterPayment`
     execution with a validated `paymentId` from the dialog; returns the
     gateway hand-off (e.g. KB SSO URL) — the recorded MojePlatba flow.
-  - Whitelist additions to `alza_prepare_mutation`:
+  - Whitelist additions to `prepare_mutation`:
     `web_place_order`, `web_after_order_payment` (high-impact set).
   - Unit tests for input validation + the 113-retry logic (mocked
     transport); live verification (task 7) on the real account with a
@@ -49,7 +49,7 @@ boundary (no new transports, typed + validated + one-time-token flows only).
 
 - **The gap:** app 2026.17 (latest release) calls
   `getDeliveryPaymentGroups` **v13**; v12 is served in parallel. The typed
-  tools (`alza_delivery_options`, `alza_payment_methods`) and the
+  tools (`delivery_options`, `payment_methods`) and the
   `delivery_payment_groups` read path still call **v12**. Both versions are
   live (re-verified 2026-09-07 *and* 2026-09-08).
 - **Why P1:** small, safe, keeps the typed surface current with the app;
@@ -65,12 +65,12 @@ boundary (no new transports, typed + validated + one-time-token flows only).
 - **The gap:** the new HATEOAS web pickup family
   (`/api/personalPickup/v1/pickupPlaceForm|points|places|places/{id}`,
   live-mapped task 2) is the pickup surface of the *current* web checkout.
-  The mobile `find_pickup_points` / `alza_select_pickup_point` cover the
+  The mobile `find_pickup_points` / `select_pickup_point` cover the
   mobile equivalents only; the web family is documented but not exposed.
 - **Why P1:** read-only, no token needed, directly usable for web-checkout
   delivery selection (pairs with G1: the `parcelShopId`/`deliveryId` that
-  `alza_web_place_order` needs come from this tool's responses).
-- **Implementation (task 6):** typed `alza_web_pickup_places` (read, no
+  `web_place_order` needs come from this tool's responses).
+- **Implementation (task 6):** typed `web_pickup_places` (read, no
   token) — inputs: optional type filter, latitude/longitude, paging;
   returns the form (type availability) + list + place detail (deliveryId,
   parcelShopId, isFree, typeText, openingHours). Origin-validated
@@ -81,11 +81,11 @@ boundary (no new transports, typed + validated + one-time-token flows only).
 ### G4. HATEOAS web cart family (W3/W4/W5) — **implemented 2026-09-09**
 
 `checkout/cart`, `checkout/cart/items`, `POST basket/v1/items` (HATEOAS
-`appAction` responses). Implemented as two typed tools: **`alza_web_add_to_cart`**
+`appAction` responses). Implemented as two typed tools: **`web_add_to_cart`**
 (commodity_id + count → POST `basket/v1/items`; extracts the basket id from the
 response's `order/{basketId}/item/{itemId}` link; the basket is visitor-keyed and
 the cookie-less add with a Balancer-Guid header was live-verified 2026-09-09) and
-**`alza_web_cart`** (basket_id → the W3 cart state + W4 item list). Unit-tested
+**`web_cart`** (basket_id → the W3 cart state + W4 item list). Unit-tested
 (exact body, exact routes, validation); live evidence
 `docs/live-evidence/gap-fix-probe-2026-09-09.json` + `gap-fix-probe3-2026-09-09.json`.
 
@@ -96,7 +96,7 @@ authenticated + guest): `POST /services/restservice.svc/v5/sendOrder3` →
 HTTP 500 `InternalServerError` (2026-09-09: fresh basket → sendOrder2 err:0 →
 sendOrder3 500, same shape). Nothing the MCP can fix server-side; the
 practical closure is G1 (typed web pipeline). Kept `unresolved`; the typed
-mobile `alza_place_order` stays live-reached/blocked with the documented
+mobile `place_order` stays live-reached/blocked with the documented
 500. **Re-test cadence:** each live-verification run (cheap: one POST).
 
 ### G6. Mobile after-order `err:1` for WCF-created orders (PA2/PA3)
@@ -105,19 +105,19 @@ Re-confirmed 2026-09-08 **and** 2026-09-09 against still-open order 1056808137
 (`getafterorderpayments` → “Faktura se zadaným ID neexistuje”;
 `afterOrderPayment` → “Aktualizujte prosím aplikace"). Expected until a
 restservice-pipeline order exists (i.e. until G5's 500 is fixed
-server-side). The web `CreateAfterPayment` (G1's `alza_web_pay_after_order`)
+server-side). The web `CreateAfterPayment` (G1's `web_pay_after_order`)
 is the working execution path in the meantime.
 
 ## P2 — candidates (status: two implemented 2026-09-09, the rest confirmed documented-only)
 
 | Candidate | Evidence | Note |
 |---|---|---|
-| Chatbot family (`chatbotapi.alza.cz` `/v1/navigation`, `/v1/chat`, pageType-coded) | W18 (live 2026-09-08; **implemented 2026-09-09**) | Typed tools `alza_chat_navigation` + `alza_chat_send` (session-scoped, visitor-keyed, token-free like `alza_web_add_to_cart`). Live corrections: navigation requires the `country` query field, the chat POST requires `ListCategoryId` (empty array works), pageType codes 1=product detail / 5=Order1 / 6=Order2 / 24=Order4. Record: `docs/live-evidence/p2-implementation-2026-09-09.md` |
+| Chatbot family (`chatbotapi.alza.cz` `/v1/navigation`, `/v1/chat`, pageType-coded) | W18 (live 2026-09-08; **implemented 2026-09-09**) | Typed tools `chat_navigation` + `chat_send` (session-scoped, visitor-keyed, token-free like `web_add_to_cart`). Live corrections: navigation requires the `country` query field, the chat POST requires `ListCategoryId` (empty array works), pageType codes 1=product detail / 5=Order1 / 6=Order2 / 24=Order4. Record: `docs/live-evidence/p2-implementation-2026-09-09.md` |
 | Web telemetry (`logapi.alza.cz /api/log/v2/logs`, `metrics/gs/ccm/collect`, `cdn-cgi/rum`) | W19 (live 2026-09-08) | Out of scope by rule; only relevant as a transport note |
 | `next-api/auth/get-session` (Next.js bootstrap) | W1 | Framework plumbing; no user value as a tool |
 | 2026.17 server-driven action fields (`afterSelectAction`/`afterDeselectAction` on D1 items, `alzaPlusActionBannerAction`) | re-audit 2026-09-07; **scan 2026-09-09** | **No new API surface needed**: live scan with a real basket — 59 deliveries + 14 payments, 0 non-null actions (`alzaPlusActionBannerAction` null) — nothing to follow up on; documented-only in the coverage doc |
 | Bank-app payment channel (PA11: `PayViaBankAppResolver`, preferred-bank-app preference) | re-audit 2026-09-07; **confirmed 2026-09-09** | Client-side UX over the same `paymentId` flow; no new API surface — stays documented-only (PA11) |
-| `GetZipCodes` on `EShopService.svc` (WCF twin of D5) | probe 2026-09-08; **implemented 2026-09-09** | `web_zip_codes` whitelist op (`alza_mobile_read`): only the PascalCase `Search` body field binds (6 candidate fields probed); the response `Value` is an HTML snippet of `zip-item` divs; `ErrorLevel:14` when nothing matches. Record: `docs/live-evidence/p2-implementation-2026-09-09.md` |
+| `GetZipCodes` on `EShopService.svc` (WCF twin of D5) | probe 2026-09-08; **implemented 2026-09-09** | `web_zip_codes` whitelist op (`mobile_read`): only the PascalCase `Search` body field binds (6 candidate fields probed); the response `Value` is an HTML snippet of `zip-item` divs; `ErrorLevel:14` when nothing matches. Record: `docs/live-evidence/p2-implementation-2026-09-09.md` |
 | Device tokens, admin routes, news, prescriptions | earlier audit | Documented out-of-scope (see coverage doc) |
 
 ## Explicitly NOT gaps (closed this goal)
@@ -135,10 +135,10 @@ is the working execution path in the meantime.
 
 **G2 — implemented.** `MobileApi.deliveryPaymentGroups` now calls **v13** with an
 HTTP-404-only fallback to v12 (`src/infra/mobile-api.ts`). Serves
-`alza_delivery_options`, `alza_payment_methods`, and `alza_checkout_preview`
+`delivery_options`, `payment_methods`, and `checkout_preview`
 automatically. Unit-tested (v13 direct, v13→v12 fallback, no fallback on 500).
 
-**G3 — implemented.** New typed read tool **`alza_web_pickup_places`** (no token):
+**G3 — implemented.** New typed read tool **`web_pickup_places`** (no token):
 inputs `order_id?/group_id?/latitude?/longitude?/types[]?/limit?/offset?/place_id?`;
 returns `{form, places, detail?}` from the `personalPickup/v1` family
 (`webPickupPlaceForm` / `webPickupPlaces` / `webPickupPlaceDetail` in
@@ -146,7 +146,7 @@ returns `{form, places, detail?}` from the `personalPickup/v1` family
 (input validation + exact routes).
 
 **G1 — implemented.**
-- **`alza_web_place_order`** (high-impact, one-time token `web_place_order`):
+- **`web_place_order`** (high-impact, one-time token `web_place_order`):
 typed inputs (delivery/group/parcel-shop, payment, user-info block with
 email/zip/phone/consent validation); runs `SaveOrder2` (with
 `alzaPlusSubscriptionId:0`/`cetelemLeasingId:0` gate-skip) → `SaveOrder3` →
@@ -155,13 +155,13 @@ AlzaPlus promo gate) → `CheckOrder4` → `SendOrder4`; throws on any non-zero
 `ErrorLevel`; returns `order_id` + `order_detail_link` (GetOrderDetailAction
 webLink) + per-step `error_levels`. WCF `d`-envelope unwrapped in
 `MobileApi.webWcfStep`.
-- **`alza_web_pay_after_order`** (high-impact, one-time token
+- **`web_pay_after_order`** (high-impact, one-time token
   `web_after_order_payment`): typed inputs (order_id, payment_id, order_hash?,
   invoice_id?, price?); runs the recorded `CreateAfterPayment` body (the
   2026-09-06 real-payment shape); returns the gateway hand-off result.
-- Read companion: `alza_mobile_read` operation **`web_after_payment_dialog`**
+- Read companion: `mobile_read` operation **`web_after_payment_dialog`**
   (WCF `GetAfterPaymentDialog`, PA8) — token-free method list for an unpaid order.
-- `alza_prepare_mutation` now accepts `web_place_order` + `web_after_order_payment`
+- `prepare_mutation` now accepts `web_place_order` + `web_after_order_payment`
   (high-impact set 9→11).
 - Unit-tested: full chain happy path incl. the 113-retry, exact WCF bodies
   (SaveOrder2/3 + SendOrder4), non-zero-step failure, single-use token, after-
@@ -172,10 +172,10 @@ All three: `npm test` 60/60, `npm run typecheck`, `npm run build`,
 
 **Live verification (task 7, 2026-09-08 — done):** real minimal-cost order
 **1057075103** (book FKP0383232, 35 CZK + AlzaBox 2680/1128203, 104 CZK
-ex-VAT) created through the exact `alza_web_place_order` WCF chain on the
+ex-VAT) created through the exact `web_place_order` WCF chain on the
 registered E2E account (user_id 100000001); the `web_after_payment_dialog`
 read returned the live after-order method list (213/216/219/143/144/203),
-and `alza_web_pay_after_order` (`CreateAfterPayment` 144 MojePlatba) returned
+and `web_pay_after_order` (`CreateAfterPayment` 144 MojePlatba) returned
 `ErrorLevel:0` with the gateway hand-off
 `https://www.alza.cz/Secure/MojePlatba-aop.htm?aop=1325060564`. Final order
 state recorded (“Objednávku jsme přijali”, phase 3). Two live findings
@@ -190,8 +190,8 @@ the WCF state valid (the retry covers the documented 113 case). Record:
 After the 2026-09-08 goal closed, a fresh triage of `docs/mobile-endpoint-coverage.md`
 + this report found four actionable items; all are now closed:
 
-- **G4 (above)** — `alza_web_add_to_cart` + `alza_web_cart` typed tools; the
-  basket add is visitor-keyed (cookie-less Balancer-Guid add live-verified), so
+- **G4 (above)** — `web_add_to_cart` + `web_cart` typed tools; the
+  basket add is visitor-keyed (cookie-less Balancer-Guid add live-verified 2026-09-09, `docs/live-evidence/gap-fix-probe-2026-09-09.json`), so
   the tools work with the standard MCP transport. `webCart` needs only the
   basket_id (the `visitors/{visitorId}` path segment is not validated
   server-side — a placeholder UUID returned the same cart).
@@ -200,16 +200,16 @@ After the 2026-09-08 goal closed, a fresh triage of `docs/mobile-endpoint-covera
   `GET /api/catalog/v1/homePage/categories/{id}?pgri=…&ui=…` (bare route → HTTP
   400; with the server-provided params → 200 `{self, breadcrumbs, name, value,
   disclaimers, shareWebLink}`). Exposed as the `home_categories` read op on
-  `alza_mobile_read` (39 read ops now).
+  `mobile_read` (39 read ops at the time; 41 as of 2026-10-07).
 - **G5/G6 re-tested 2026-09-09** (above) — both unchanged; they stay
   server-side `unresolved` with a per-run re-test cadence.
 - **Found & fixed during the round:** the `web_after_payment_dialog` read op
-  (added 2026-09-08) was missing from the `alza_mobile_read` zod enum — the op
+  (added 2026-09-08) was missing from the `mobile_read` zod enum — the op
   existed in the domain layer but was unreachable through the tool. Now in the
-  enum (39 ops).
+  enum (39 ops at the time; 41 as of 2026-10-07).
 
 Not actionable (unchanged): AT3 (vision API — no static route), the P2 table
-(boundary/server-side), and the mobile `alza_place_order` path blocked at G5.
+(boundary/server-side), and the mobile `place_order` path blocked at G5.
 Gate: `npm test` 63/63, `npm run typecheck`, `npm run build`, `git diff --check`
 green (2026-09-09). Live records: `docs/live-evidence/gap-fix-probe-2026-09-09.json`,
 `docs/live-evidence/gap-fix-probe3-2026-09-09.json`.
@@ -225,7 +225,7 @@ below gets exactly one class — the resolution path this goal commits to:
   server-side). Terminal state: *fixed* (typed implementation + unit tests + live
   evidence) or *server-side-conclusive* (fresh dated re-test evidence + the per-run
   re-test cadence kept, row stays `unresolved`).
-- **typed-wrapper-candidate** — a typed tool / `alza_mobile_read` op within the MCP
+- **typed-wrapper-candidate** — a typed tool / `mobile_read` op within the MCP
   security boundary (static route, explicit input validation, one-time token on
   high-impact mutations, origin validation). Terminal state: implemented +
   live-verified, or an explicit dated rationale for staying blocked recorded on the row.
@@ -237,7 +237,7 @@ below gets exactly one class — the resolution path this goal commits to:
 
 | Row(s) | Operation / action | Class | Task | Notes |
 |---|---|---|---|---|
-| O3 (G5) | mobile `sendOrder3` HTTP 500 — blocks typed `alza_place_order` step 2 (and O5) | fix-attempt (server-side-suspect) | task-2 | **terminal: server-side-conclusive (2026-09-16, `docs/live-evidence/g5-g6-or11-retest-2026-09-16.md`)** — byte-level app request from APK 2026.17.0 replayed live: the 500 reproduced across UA versions 2026.15/456 + 2026.17/459 + future 2026.18/460 + the MCP control UA; body shapes full/guest/empty/email/`dEmail`; fresh-basket pipeline state (getUserData → basket/add → sendOrder1 → v13 groups → sendOrder2 all 200 err:0, resolved delivery group); registered + guest; and **both hosts `www.alza.cz` and `m.alza.cz`** (the APK host-resolution chain `h31.d()` → `uek.g()` → `u5j` join proves the app's production-mobile API host is **m.alza.cz** — new documented fact, row O3 updated). UA-independent, body-shape-independent, host-independent, auth-independent, pipeline-state-independent → row stays `unresolved`, per-run re-test cadence kept |
+| O3 (G5) | mobile `sendOrder3` HTTP 500 — blocks typed `place_order` step 2 (and O5) | fix-attempt (server-side-suspect) | task-2 | **terminal: server-side-conclusive (2026-09-16, `docs/live-evidence/g5-g6-or11-retest-2026-09-16.md`)** — byte-level app request from APK 2026.17.0 replayed live: the 500 reproduced across UA versions 2026.15/456 + 2026.17/459 + future 2026.18/460 + the MCP control UA; body shapes full/guest/empty/email/`dEmail`; fresh-basket pipeline state (getUserData → basket/add → sendOrder1 → v13 groups → sendOrder2 all 200 err:0, resolved delivery group); registered + guest; and **both hosts `www.alza.cz` and `m.alza.cz`** (the APK host-resolution chain `h31.d()` → `uek.g()` → `u5j` join proves the app's production-mobile API host is **m.alza.cz** — new documented fact, row O3 updated). UA-independent, body-shape-independent, host-independent, auth-independent, pipeline-state-independent → row stays `unresolved`, per-run re-test cadence kept |
 | PA2/PA3 (G6) | mobile after-order options + execution `err:1` on WCF-created orders | fix-attempt (server-side-suspect) | task-3 | **terminal: server-side-conclusive (2026-09-16, `docs/live-evidence/g5-g6-or11-retest-2026-09-16.md`)** — re-tested against cancelled order 1058423434 with the exact app UA 2026.17/459: `err:1` persists across UA variants (app UA vs control), auth variants (Bearer/no-Bearer), paymentIds 103/144 and order states (cancelled → messages “Objednávka se zadaným ID neexistuje” (PA2) / “Objednávka nebyla nalezena” (PA3); the still-open 2026-09-08 run had “Faktura se zadaným ID neexistuje” / “Aktualizujte prosím aplikace”). **Not an app-version gate**; `v3`/`v5` (PA2) and `v5` (PA3) bumps → HTTP 404 (the APK string pool carries exactly `v2`/`v4`). PA3 fired only under the PA2-err:1 safety gate — no charge possible. Rows stay `live-verified` with the documented limitation |
 | OR11 (2026-09-15 anomaly) | order cancellation — 2026-09-15 re-test got `null` responses + “Zpracováváme změny” (2026-09-06 runs were 202 Accepted) | fix-attempt | task-4 | **terminal: resolved (2026-09-16, `docs/live-evidence/or11-cancel-retest-2026-09-16.json` + `or11-cancel-followup-2026-09-16.json`)** — the “null” was **202 Accepted with an empty body** (async cancellation accepted); the cancellation had taken effect (the order re-read showed “Objednávka byla zrušena”, phase 4, unlocked); re-issuing the PUT is idempotent-safe (re-submits, re-enters “Zpracováváme změny”, resolves back to cancelled). No implementation change needed — row OR11's 202-accepted semantics stand; the authenticated `GET /api/v1/orders/{id}` detail route 404s on the WCF port-1002 service (the anonymous read is the working detail route) |
 | A17 | GDPR data export link (read) | typed-wrapper-candidate | task-5 | **terminal: fixed (2026-09-22, `docs/live-evidence/task5-a17-or6-or10-k2-2026-09-22.md`)** — typed `gdpr_info` read (personalDetails 200 with `gdprInfoAction`+`deleteAccountAction`; gdprDialog 200, `emailInfo` = E2E login email) + `gdpr_export` low-risk mutation (POST `gdprInformation` → **202 Accepted**); unit tests in `test/task5-actions.test.ts`; row now `live-verified` |
@@ -256,7 +256,7 @@ below gets exactly one class — the resolution path this goal commits to:
 | OR9 | cancel drop order (AlzaBox) (high-impact) | typed-wrapper-candidate | task-6 | **terminal: blocked (dated rationale, 2026-09-24)** — AlzaBox order 1056808137 is one-off/completed, no `cancelDropOrder` action; no active AlzaBox subscription (subscriptions 404) and none creatable without a payment-capable state; re-test target recorded |
 | S5 | limit-exceeded repayment (charges card) | typed-wrapper-candidate | task-6 | **terminal: blocked (dated rationale, 2026-09-24)** — needs a **failed-installment** state; the standing account holds no subscription at all (subscriptions 404, 2026-09-22) → no installment, no failed installment; state unreachable; re-test target recorded |
 | PA7 + registry `addToCartAction`/`commodityCodesCarouselAction` | quick-order payment (creates + pays) | typed-wrapper-candidate | task-6 | **terminal: blocked (dated rationale, 2026-09-24)** — `SubmitQuickOrder` needs a **stored payment method** (immediate charge); the standing E2E account and the 2026-09-24 disposable account hold none (PA1 = option groups only; no stored-card read route); the action is not offered without one; re-test target recorded |
-| P7/P8/D6 | delivery variants/time-frames + personal-delivery scheduling forms | typed-wrapper-candidate | task-6 | **terminal: blocked (dated rationale, 2026-09-24)** — per-basket forms only on `canPickDeliveryTime=true` deliveries; live basket scan (64 delivery variants, disposable 100000002): **0** qualify (`showCourierTimeIntervalPicker` is a UI rule, not a form surface); static read already typed (`alza_delivery_options`); re-test target recorded |
+| P7/P8/D6 | delivery variants/time-frames + personal-delivery scheduling forms | typed-wrapper-candidate | task-6 | **terminal: blocked (dated rationale, 2026-09-24)** — per-basket forms only on `canPickDeliveryTime=true` deliveries; live basket scan (64 delivery variants, disposable 100000002): **0** qualify (`showCourierTimeIntervalPicker` is a UI rule, not a form surface); static read already typed (`delivery_options`); re-test target recorded |
 | PA5 | Klarna hand-off | policy-blocked | — | leaves Alza origin (security boundary); rationale already on the row |
 | PA6 | Google Pay | policy-blocked | — | external provider charge; rationale already on the row |
 | PA11 | bank-app payment channel | policy-blocked | — | client-side UX over the same PA2/PA3/PA9 `paymentId` flow; no API surface |
@@ -276,9 +276,13 @@ PA4/PA5/PA6/PA7; `DeliveryVariantsActions`/`DeliveryTimeItemsWithForm`/`Delivery
 personal-delivery actions = P7/P8/D6 — each classified once via its main row above.
 
 Adjacent (not a blocked row, noted to avoid silent omission): B9 watchdog's persistent
-creation is reversible only through the dynamic `WatchdogsParams.deleteAction` form
-(row stays `source-confirmed`); if the user wants the delete wrapped, it folds into
-task-6 the same way as OR9.
+creation was reversible only through the dynamic `WatchdogsParams.deleteAction` form.
+**Closed 2026-10-06 (issue #17)**: the list (B9a, user navigation → `watchDogs/commodities`)
+and the delete (B9b, the per-product `watchdogDialog`'s `deleteAction` →
+`DELETE webapi/api/watchdog/v1/{watchdogId}`) were found and live-verified together with
+create. The rows are now `live-verified` and wrapped by the typed `watchdog_list` /
+`watchdog_set` / `watchdog_delete` tools (one-time tokens, account email never surfaced;
+`docs/live-evidence/watchdog-b9-2026-10-06.md`).
 
 Classification counts: 21 main-table `blocked` rows + 2 `unresolved` rows (O3, AT3) +
 the 2 G6 rows (PA2/PA3, labeled `live-verified` with a documented limitation) + the
@@ -325,7 +329,7 @@ gaps that don't change which endpoints work, but were actively misleading
 about *how* the working tools relate to each other:
 
 - **`OR11` (order cancellation) closed**: now a typed tool, `cancel_order`
-  (one-time token, `reason` 0–5), live-verified against the real order above
+  (one-time token, `reason` 0–5), live-verified 2026-09-06 against the real order above (`docs/live-evidence/e2e-order-payment-complete.md`)
   (`PUT .../cancellations` → 202). Unit-tested.
 - **Cart-pairing correction**: `web_place_order` submits the cart populated by
   `add_to_cart` (mobile `restservice.svc/v2/basket/add`), **not** the separate
@@ -368,7 +372,7 @@ about *how* the working tools relate to each other:
   `web_place_order`) is unchanged, but the exact failing step is state-dependent
   rather than always `sendOrder3` — worth noting for anyone re-verifying G5.
 
-### `list_categories` drill-down bug — found, not yet fixed (2026-09-27)
+### `list_categories` drill-down bug — found 2026-09-27, fixed since (see CHANGELOG: `list_categories(parent_id)` now returns the real subcategories)
 
 - **The gap:** `list_categories({parent_id: 18890188})` ("Počítače a
   notebooky") returned the same 21 top-level categories as
@@ -404,7 +408,32 @@ about *how* the working tools relate to each other:
   30 rows, unchanged). Unit-tested (`pickAdditionalProperties` in
   `test/catalog-sort.test.ts`).
 
-### `select_pickup_point` re-test needed against an authenticated session
+### `compare_products` side-by-side comparison — added (2026-10-06)
+
+- **The gap ([#11](https://github.com/lukabudik/alza-mcp-community/issues/11)):** to compare
+  candidates, an agent had to call `get_product` N times and build the table
+  itself, which filled its context with full product payloads.
+- **Fix:** `compare_products({codes: 2–6, summarize?})` (catalog toolset,
+  read-only) fetches through `Catalog.getProduct` (product cache), at most two
+  pages at a time. It returns one aligned table: Price, Availability and Rating
+  first, then every spec name found in any product, matched by exact name. A
+  code that fails gets its own `ok: false` column instead of failing the call.
+  The alignment is a pure function, `buildComparisonTable`, with unit tests.
+- **Sampling ([#18](https://github.com/lukabudik/alza-mcp-community/issues/18)):**
+  `summarize: true` calls `server.createMessage` only when the client advertises
+  `sampling`. The request uses `includeContext: "none"` and `maxTokens: 400`,
+  and the system prompt limits the model to the table. Without the capability,
+  the call returns `summary.status: "unavailable"` and no error. A sampling
+  failure returns `status: "failed"`.
+- **Verification:** **live-verified** 2026-10-06 with two 27" monitors plus one
+  bogus code. 37 aligned rows came back and the bogus code got its own error
+  column. The sampling round trip was run with a stub sampling client; it was
+  not tested with a real sampling-capable host
+  (`docs/live-evidence/compare-products-2026-10-06.md`). The same run found that
+  JSON-LD spec values were HTML-escaped (`27 &quot;`). `pickAdditionalProperties`
+  now decodes entities.
+
+### `select_pickup_point` re-test against an authenticated session — done 2026-10-06 (does not select a pickup point)
 
 - **The observation (2026-09-26, anonymous session)**: `delivery_options`'
   delivery entries all carry null `beforeSelectAction`/`afterSelectAction` —
@@ -420,14 +449,29 @@ about *how* the working tools relate to each other:
   only populate for an authenticated cart. Re-test target: run the same
   sequence against a real authenticated session and see whether
   `beforeSelectAction` is populated.
+- **Authenticated re-test (2026-10-06, `unresolved` → resolved as "not a pickup-point
+  selector")**: on the authenticated owner session, `delivery_options` returned 2 groups
+  (59 + 56 deliveries) and 12 payments. All 127 entries had null
+  `beforeSelectAction`/`afterSelectAction`/`afterDeselectAction`, and the AlzaBox entry
+  had `associatedItems_cnt: 0`, so no association form exists for an authenticated
+  cart either. `select_pickup_point` (`getDeliveryAssociations`, payload mirroring the
+  cart's current AlzaBox selection) returned the same delivery → payment association
+  list as the anonymous run (payment ids 103/143/144/203/243/211/216, each with the
+  delivery price). The cart was recorded before the test and was unchanged afterwards.
+  `add_to_cart` was deliberately skipped: the owner's cart was already non-empty, and
+  there is no verified line-removal route to restore it exactly. Evidence:
+  [`docs/live-evidence/select-pickup-point-auth-retest-2026-10-06.md`](live-evidence/select-pickup-point-auth-retest-2026-10-06.md)
+  (+ `.json`). **Outcome applied**: the tool description now says what the route does
+  and points at the working chain below. A rename to `delivery_payment_associations`
+  (or removal) is proposed to the maintainer.
 - **Workaround that works today**: the live-verified
   `add_to_cart` → `delivery_options` → `web_pickup_places` (parsing
   `orderId`/`groupId` from the AlzaBox option's `deliveryOption.href`) →
   `web_place_order` (with `parcel_shop_id` from `web_pickup_places`) chain
   places a real AlzaBox order without needing `select_pickup_point` at all —
-  this is what should be recommended until the above is re-tested.
+  this is the recommended pickup-point path (confirmed by the 2026-10-06 re-test).
 
-### Search-time attribute/facet filtering — closed for Checkbox-type facets (2026-09-27)
+### Search-time attribute/facet filtering — closed for Checkbox-type (2026-09-27) and Slider-type (2026-10-06) facets
 
 - **The gap:** Alza's category pages have a rich per-category attribute filter
   system (facets) — e.g. screen diagonal, native contrast, panel technology,
@@ -453,7 +497,14 @@ about *how* the working tools relate to each other:
   own redirect for a single-category-matching query) and found that
   Checkbox-type facets (the majority — brand, native contrast, panel type,
   resolution, interfaces, aspect ratio, backlight, color depth, energy
-  class, …) DO have working URLs: `{categoryId}-par{paramId}-{valueId}.htm`,
+  class, …) have a URL *form*, but only some values are served (**correction,
+  live 2026-10-07**: panel type `36359=239959909` (IPS) and resolution
+  `18073=239735343` (4K) on monitors category 18842948 are redirected to the
+  unfiltered page, like the earlier "Quad HD" redirect (2026-10-03); HDMI
+  works because Alza publishes an SEO landing page for it — which values have
+  one is only visible from the redirect, so `list_category_filters` cannot mark
+  them and `search_products` errors instead of returning unfiltered results)
+  with the URL form: `{categoryId}-par{paramId}-{valueId}.htm`,
   directly parallel to the producer pattern `{categoryId}-v{producerId}.htm`.
   Live-verified: (a) the facet JSON's `v` field is exactly the URL's
   `valueId` (byte-identical, e.g. `239739715` for HDMI) — filter URLs can be
@@ -481,20 +532,57 @@ about *how* the working tools relate to each other:
   `search_products` returned real, correctly-narrowed results. Unit-tested
   (`buildFilteredCategoryUrl`, `parseFacetsResponse` in
   `test/catalog-sort.test.ts`).
-- **Still not filterable**: Slider-type facets (screen diagonal, refresh
-  rate, response time, brightness, port *counts*, width/height/depth/weight,
-  color-gamut %, energy consumption) — confirmed no discoverable URL/API
-  encoding exists for these (the jQuery UI slider fires no XHR on
-  interaction this session could capture). `min_screen_inches`/
-  `max_screen_inches`'s name-parsing heuristic remains the substitute for
-  screen size specifically; other slider attributes have no substitute —
-  compare via `get_product`'s scraped `params` field instead.
-  `list_category_filters` marks these groups `filterable: false` so the
-  distinction is explicit, not silently missing.
-- **Re-test target**: if the slider's XHR can be found (e.g. by capturing
-  network traffic through a full mouse-drag interaction rather than a
-  programmatic click, which this session didn't attempt), a proper
-  server-side range filter could replace the size-parsing heuristic too.
+- **Slider-type facets: closed 2026-10-06 (`live-verified`, issue #10).**
+  (Superseded: the 2026-09-27 note said slider facets had no URL/API encoding.
+  That attempt used a programmatic click, which fires no XHR.) A real Playwright
+  mouse drag (`mouse.down` → 15 × `mouse.move` → `mouse.up`) on the diagonal
+  slider of `/lcd-monitory/18842948.htm` found the mechanism:
+  1. **URL hash**: the page writes
+     `#f&cud=0&pg={page}&prod=&par{paramId}={from}--{to}` (e.g.
+     `par17816=711.2--2667`). Values are the facet's own step values (`v` in the
+     C3 facets API), and there is one `par` entry per slider. The canonical URL and
+     `rel=next` don't change. The pager anchors are rewritten to the hash.
+  2. **XHR**: the page's JS then POSTs `/Services/EShopService.svc/Filter`
+     `{idCategory, producers, parameters:[{typeId, valueFrom, valueTo, orderFrom, orderTo, valueIds}], page, pageTo, sort, searchTerm, …}`.
+     The JSON reply is `{d:{Boxes (result-card HTML), Count, Page, PagerBottom, …}}`.
+  3. **A fresh page load of the hash URL applies it.** The site's JS issues
+     the same `Filter` call. It composes with the existing path segments
+     (`-v{producer}-par{param}-{value}` checkbox filters are copied into the
+     body), and `pg=N` in the hash selects the page.
+  4. Constraints observed live: **both bounds are required**. A missing upper
+     bound collapsed to the slider minimum, which gave 0 results. The page snaps values to real steps and
+     clamps them to the filtered subset's own range. The search page
+     (`/search.htm`) has no sliders and ignores the hash. A `searchTerm` injected
+     into the `Filter` body is ignored, so range filtering is a category-browse
+     feature, like the checkbox filters. **Units differ per category.** The diagonal
+     is millimetres on monitors (`17816`) and laptops (`316`) but inches on TVs
+     (`41706`). Laptop RAM is in MB.
+  - **Implemented**: `search_products`'s `filters` accepts
+    `{param_id, min?, max?}` next to `{param_id, value_id}`.
+    `list_category_filters` marks Slider groups `filterable: true,
+    filterMode: "range"` and exposes each step's raw `value`. `Catalog`
+    snaps the bounds to real steps (`snapRange`) and always sends both. It loads
+    `{filteredCategoryUrl}{buildRangeHash(…)}`, waits for the page's own
+    `Filter` reply, and extracts cards from `d.Boxes`. The DOM isn't used here
+    because it isn't cleared on an empty reply. It also reads the request body
+    back, so it can error out if a range wasn't applied and report the
+    effective ranges as `appliedRanges`. A range with no step inside it returns
+    an empty result (`empty: true`) without fetching a page.
+  - **Screen size**: with `category_id`, `min_screen_inches`/
+    `max_screen_inches` now run through the category's own diagonal slider. The
+    slider is found by its inch-labelled values, so it works with any unit (mm
+    or inches). The name-parsing heuristic is now only the fallback when no
+    `category_id` is given, the category has no diagonal slider, or the
+    category's facets can't be fetched (screen size alone falls back; explicit
+    range filters surface the error).
+  - Live end-to-end through the MCP server (monitors refresh ≥ 240 Hz, spot-checked
+    320 Hz via `get_product`; monitors 42"–45"; TVs 75"–77"; laptops RAM ≥ 64 GB,
+    spot-checked; brand + checkbox + two sliders; page 2; price sort sweep; empty
+    range; misuse error): see
+    [`live-evidence/range-filters-2026-10-06.md`](live-evidence/range-filters-2026-10-06.md).
+    Unit tests: `test/range-filters.test.ts`.
+  - Still open: keyword text cannot be combined with any facet filter (checkbox
+    or range), because Alza's category-browse path has no search-term input.
 
 ### AlzaBox size-eligibility surfaced pre-checkout — closed as infeasible from product data (2026-09-27)
 
@@ -514,3 +602,97 @@ about *how* the working tools relate to each other:
   product-page-level signal to build this from; `delivery_options` against a
   live cart remains the only way to learn AlzaBox eligibility. Not promoted
   to a numbered G-item — closed as a dead end, not deferred.
+
+## recommend_alternatives live verification (issue #12, 2026-10-06)
+
+Label: `live-verified` (read-only, unauthenticated, `ALZA_TOKEN_FILE=none`, CF sidecar transport).
+
+- `GET /services/restservice.svc/v1/alternatives/{commodityId}` (C7) returned HTTP 200 without a token: `{has_next, total, data[]}`; each card has `id`, `code`, `name`, `url`, `priceNoCurrency`, `rating` (0-5), `ratingCount`, `avail`, `img`; no brand field. 8 alternatives for an iPhone 17 256GB commodity (all colour variants at the same price).
+- Tool run end to end through the MCP server (product page via browser for source price/brand/category, then `MobileApi.alternatives` with the id parsed from the URL): `better-specs` and `same-brand` returned Alza's list ranked by rating; `cheaper` found nothing strictly cheaper in Alza's list, fell back to a same-category `search_products` (category from the breadcrumb is the narrow sub-category "iPhone 17") and honestly returned no matches.
+- Known limits: the fallback searches by the breadcrumb category name (not a category id), so a very narrow sub-category can yield no cheaper candidates; `better-specs` ranks by rating, not by spec-table comparison.
+
+### `get_deals` — where sale items come from (research 2026-10-06, issue #13)
+
+Question: where can a read-only tool get discounted products with current price, original price and discount %? All findings below are against alza.cz on 2026-10-06 (anonymous, no account).
+
+| Candidate source | Result | Label |
+|---|---|---|
+| Search/category listing cards (`.browsingitem`) | **Yes.** The price box (`.ads-pb`) carries the original price in two forms: `.ads-pb__original-price--strike` = the crossed-out original price (e.g. `12 490,-` now, `15 390,-` was; header badge "Zlevněno -18 %"), and a plain `.ads-pb__original-price` = a savings amount (`Ušetříte 100,-`, so original = current + savings). Example: monitor listing 18842948 page 1 → 3 strike cards + 2 "Ušetříte" cards of 24; page-1 sweep of 3 pages found 8 ≥5 % deals. Other header badges ("Super cena", "Cenová bomba") appear with NO original price on many cards and are not treated as discounts. | `live-verified` |
+| "Akce"/discount facet via `list_category_filters` | **No.** The full monitor facet list (47 groups, category 18842948) contains no sale/discount/Akce facet; also none exposed in the checkbox facets that `buildFilteredCategoryUrl` can encode. | `live-verified` (negative) |
+| Sale category pages | **Marketing hubs, no product grid.** `/vyprodej` → `/mega-slevy/y842.htm`, `/outlet` → `/zbozi-z-druhe-ruky`, `/akce` and `/zlevneno` → 404. The Mega slevy hub links `Alza dny` (`/18906341.htm`), `AlzaPlus+ slevy` (`/18906481.htm`) and has a "Podle slevy" sort control (`#sort_11`, client-side) — none render `.browsingitem` cards on load (0 cards). Top-level categories (e.g. `/18890188.htm` Počítače a notebooky) are hubs with 0 cards too; only leaf categories list products. | `live-verified` (negative for a scrapeable sale list) |
+| Free-text `search.htm?exps=zlevněno` | Matches the word in product text (books, cosmetics), not a sale list. `exps=výprodej` redirects to the Mega slevy hub (0 cards). | `live-verified` (negative) |
+| Mobile API route for deals | Not present in the APK-confirmed route inventory (`docs/mobile-endpoint-coverage.md`); not investigated further this round. | `unresolved` |
+| Coupon-block prices on cards ("Koupit s kódem ALZADNY15 … 3 987,-", "Přidat AlzaPlus+ a koupit hned levněji") | Conditional prices (code / AlzaPlus+ membership). Deliberately NOT treated as the sale price. | `live-verified` (observed, excluded) |
+
+**Resolution:** new read-only `get_deals({category_id?, min_discount_percent?, limit?})` (catalog toolset) scans category listing pages `/{id}.htm` (3 pages ≈ 72 cards for a given leaf `category_id`; page 1 of five popular leaf categories — phones 18843445, notebooks 18842920, monitors 18842948, TVs 18849604, headphones 18843602 — when omitted) and reports only cards with an observed original price, computing `discountPercent = (original − current) / original` itself (the "Zlevněno -N %" badge is never read). Live run (monitors, 2026-10-06): 72 cards scanned, top deal 34.7 % (5 990 from 9 169); the computed 18.8 % / 14.9 % for two products matched their pages' own -18 % / -14 % badges after rounding. Limits, stated in the tool description: bounded sample (not all of Alza's sale inventory), shelf price only (no coupon/AlzaPlus+ price), **CZ-scoped** — the savings wording (`Ušetříte`) and the `N,-` price format are Czech-specific, so the tool errors on `.sk`/`.hu`/… instead of guessing. Dated live evidence: `docs/live-evidence/get-deals-2026-10-06.md`.
+
+## Search suggestions / autocomplete (issue #14, 2026-10-06)
+
+- **Endpoint** `GET https://webapi.alza.cz/api/anonymous/search/whisperer/v1/whisper?country=CZ&visitor={guid}&searchTerm={q}` — `live-verified` 2026-10-06 (browser capture + plain-HTTP replay via the CF sidecar, no auth). Companion `.../emptySearch` for the empty-box dropdown. Details in `docs/mobile-endpoint-coverage.md` C15/C16.
+- **Exposure** typed read-only `autocomplete` tool (catalog toolset). APK-side equivalent not separately mapped (`unresolved`); the response carries app-style `appLink` actions (`catalogSearch`, `catalogCategory`, `catalogProductDetail`, `webView`), so the mobile app evidently consumes the same route.
+- **Observed limits** ≤5 items per section; `phrases` is often empty for multi-word queries (categories/products still returned); the web UI sends no token for this call.
+
+### Standalone AlzaBox locker discovery — implemented (2026-10-06, [#8](https://github.com/lukabudik/alza-mcp-community/issues/8))
+
+- **The gap:** `find_pickup_points` returned showrooms only. AlzaBoxes were
+  reachable only through a live cart (`add_to_cart` → `delivery_options` →
+  `web_pickup_places`), because `personalPickup/v1/places` is cart-scoped
+  (HTTP 400 without `orderId`/`groupId`, re-confirmed 2026-10-06).
+- **Resolution:** the public locker map at `https://www.alza.cz/alzabox` (the
+  `alzabox.htm` URL from the issue is a 404) loads its data from a separate
+  cart-free family: `GET /api/salesNetwork/v1/places?types%5B0%5D=1&latitude=&longitude=&ordering=0&limit=100`.
+  It needs no login or cart, sorts all 4015 AlzaBoxes by distance, and returns
+  name, address, GPS, `parcelShopId` and `deliveryId` (2680). The upstream
+  caps `limit` at 100. `find_pickup_points` now makes one request per
+  uncached geocoded centre and caches the parsed list for 12 h. It applies
+  radius and limit locally and merges lockers with the curated showroom list
+  by distance. `types: ["alzabox"]` returns lockers only. If the locker
+  request fails while showrooms were also requested, the tool returns
+  showrooms with a `warnings[]` entry. Coverage rows SN1–SN4 in
+  `docs/mobile-endpoint-coverage.md`.
+- **Evidence:** `live-verified` 2026-10-06 through the built MCP server
+  (anonymous, `ALZA_TOKEN_FILE=none`, CF sidecar): `500 02` + `["alzabox"]` →
+  5 lockers 0.2–1.1 km in 741 ms. The repeat query was a cache hit (0 ms, no
+  upstream call). `170 00` with default types → the Holešovice showroom
+  merged at 0.4 km between lockers. Full record:
+  `docs/live-evidence/alzabox-lockers-2026-10-06.md`. Fixture test:
+  `test/pickup.test.ts` with `test/fixtures/sales-network-places.json`.
+- **Still open:** the list can't say whether a given product fits a locker.
+  Oversized items (34"+ monitors, 2026-09-26 above) skip the whole network,
+  and only the cart flow knows. The tool description says this. Locker
+  opening hours come from the per-place detail (SN3). The tool fetches it only
+  for the first 10 lockers returned, caches each for 1 h, and skips a locker's
+  hours if its lookup fails. Re-verified live 2026-10-06: `602 00` → 4 lockers,
+  3 `Nonstop` and one shopping-arcade locker `09:00 - 21:00`.
+  The `icon-2-xl` vs `icon-2` image split might mark XL lockers, but that is
+  `unresolved`. Only alza.cz was live-verified; other locales use the same
+  route on their own origin.
+
+### Streamable HTTP transport ([#16](https://github.com/lukabudik/alza-mcp-community/issues/16)): local mode shipped, hosting deferred (2026-10-06)
+
+- **Shipped:** `alza-mcp-community --http [--port N]` / `ALZA_TRANSPORT=http` (`src/http.ts`). There is one `McpServer` per MCP session, and only the `catalog` toolset is usable unless `ALZA_HTTP_ENABLE_ACCOUNT=1`. `ALZA_TOKEN_FILE` is loaded only with `ALZA_HTTP_ALLOW_TOKEN_FILE=1`. The local transport, catalog search over HTTP, the toolset lock, per-session toolset/OAuth isolation and per-session sidecars are **live-verified**: see [live-evidence/streamable-http-2026-10-06.md](live-evidence/streamable-http-2026-10-06.md).
+- **Why the account toolsets are locked on HTTP:** they sign in to and act on a real Alza account (orders, payments, credential changes). A network endpoint can be reached by more than one client and has no built-in authentication, so these tools are opt-in on HTTP. The operations themselves are unchanged and stay documented: `list_toolsets` shows every locked group and why it is locked.
+- **Hosting (Vercel `mcp-handler`, Fly, Railway): unresolved, follow-up.** Alza's Cloudflare Bot Management lets the headless browser and the `curl_cffi` sidecar through from a residential IP. From datacenter IPs they are far more likely to be challenged, as the GitHub-hosted canary runs already show. A hosted instance probably needs a residential proxy or a browser-as-a-service (`ALZA_CDP_URL`), plus sticky sessions and authentication in front of the endpoint. None of this was attempted.
+- **Live canary from GitHub-hosted runners: blocked (re-tested 2026-10-07, [run 37578987022](https://github.com/lukabudik/alza-mcp-community/actions/runs/37578987022)).** Every probe got HTTP 403 with `cf-mitigated: challenge` ("Okamžik…" challenge page) for `www.alza.cz` home and search, the `webapi` whisper endpoint and `identity.alza.cz` discovery. That held for plain curl, the `curl_cffi` Chrome-fingerprint sidecar and headless Chromium from the runner's Azure IP, and for curl_cffi, headless and headed Chromium (Xvfb) routed through Cloudflare WARP. The same `curl_cffi` request gets 200 from a residential IP. The fix is the egress, not the client: a self-hosted runner on a residential or office IP (`CANARY_RUNS_ON`), or a residential proxy (`ALZA_PROXY_URL`).
+
+### PC builder (#15): implemented 2026-10-06, with three catalog findings
+
+- **What shipped:** `pc_build_check` and `pc_build_suggest` live in the new `pc_builder` toolset, which is off by default. The compatibility rules are pure functions in `src/domain/pc-build.ts`. They cover socket, RAM generation / DIMM type / slots, RAM ↔ CPU, PSU wattage + headroom, GPU length, cooler height or radiator size, cooler socket, motherboard and PSU form factor, and display output. The spec names come from a Czech per-component map. Live evidence is in `docs/live-evidence/2026-10-06-pc-builder.md`.
+- **`blocked`: socket / memory-type / form-factor URL filters in CPU and motherboard categories.** `list_category_filters` reports them as checkbox facets (CPU `Socket` 432, motherboard `Socket` 408 / `Formát základní desky` 411 / `Typ paměti` 414). Alza 30x-redirects every such `-par…` URL to the unfiltered category (live 2026-10-06), and `search_products` errors as designed. The builder narrows candidates on the client instead: first chipset/DDR/wattage name hints on the listing cards, then the detail page's `params`. RAM uses the dedicated DDR5 and DDR4 categories. Only the brand facet (`producer_ids`) is used as a URL filter. Re-test target: a different URL encoding for these facets.
+- **`live-verified` (negative, 2026-10-06): `/search.htm?idc={category}` is not category-scoped.** "psu" scoped to the PSU category returned dog food. `pc_build_suggest` browses the category listing page `/{categoryId}.htm` instead, through the internal `SearchOptions.browse`.
+- **`get_product`'s 30-row spec cap:** a GPU's `TDP` was row 29 of 30. `Catalog.getProductSpecs` keeps up to 80 rows for the builder from the same page load and cache. The public `get_product` contract (≤ 30 rows) is unchanged.
+- **Spec-table render race, fixed:** one live run got a PSU page (`AAnagp2a4`) with no spec rows at the `load` event. A read a minute later had the full table. `getProduct`/`getProductSpecs` now wait up to 4 s for the table and read the page again whenever both spec sources are empty.
+- **Remaining limits (`unresolved`):**
+  - Alza does not publish power figures for every GPU. When `TDP` is missing, the draw is derived from `Doporučený výkon zdroje` (× 0.4). If neither row exists, a fallback of 250 W is assumed and the rule warns.
+  - The CPU boost allowance is TDP × 1.35. That matches AMD's PPT, but Intel's PL2 can be higher.
+  - Suggest candidates are the first listing page (Alza's own order) of each category, not the whole catalog.
+  - Storage has no compatibility rule. M.2 slot and PCIe generation checks are not modelled.
+
+### Catalog QA fixes (issues #58, #70, #71, #75, #76, #77; live-verified anonymously 2026-10-07)
+
+- **`live-verified` (#76) brand landing redirect on page 1.** `GET /18843445-v1299.htm` (phones + Samsung) answers with a redirect to the curated landing page `/mobily-samsung/18855066.htm` (title "Mobilní telefony Samsung Galaxy", 24 cards, all Samsung), while `/18843445-v1299-p2.htm` keeps the `-v1299` segment. The redirect guard saw the missing segment and rejected page 1. It now accepts the redirect only when the sole dropped segment is the single requested producer, the landed category id differs from the requested one, and the landing page's title/heading names that brand (looked up in `list_category_filters`'s `brands`). A redirect back to the plain category or to a page that does not name the brand still errors.
+- **`live-verified` (#75) multi-brand URLs do not exist.** `/{cat}-v1357-v1611.htm`, `-v1357-1611` and `-v1357,1611` all return Alza's 404 error page, which the scraper used to turn into "0 candidates scanned". `producer_ids` now accepts at most one id (schema `maxItems: 1`, domain error as well), and a 404 for a filtered page in an existing category is an error. Call once per brand to compare brands.
+- **`live-verified` (#77) unknown category ids.** `/999999999.htm` and `/-1.htm` return HTTP 404 ("Chyba | Alza.cz"); `search.htm?exps=x&idc=999999999` returns HTTP 200 with unrelated keyword results. `search_products` (keyword path), `list_category_filters` and `list_categories` (with `parent_id`) now return `category N not found`. A real leaf category still returns "No categories.".
+- **`live-verified` (#70) alza.sk cards.** The card DOM is identical to alza.cz; only the strings differ: price `395,90 €` / `297 €` (`.ads-pb__price-value`), CTA `Do košíka` / `Vybrať variant` (purchasable) and a standalone `Strážiť` button (not purchasable; the `Sledovať dostupnosť alebo cenu` link is on every card). `parsePrice` now reads `N[,dd] €` and `N Kč` besides `N,-`, and the CTA detection knows the Slovak labels, so price, `availability`, `min_price`/`max_price`, price sorts and `in_stock` work on alza.sk. Products whose price cannot be read are now excluded when `min_price`/`max_price` is set (previously they always passed).
+- **`live-verified` (#71)** `recommend_alternatives` `same-brand` skipped the diagonal when comparing leading name tokens: `34" iiyama …` no longer matches an `AOC` source.
+- **#58** `page` is limited to 1–50 (the highest page Alza renders links for), the sweep loop starts at `page` instead of counting up from 1, and `query` (200), `get_product.code` (64) and `find_pickup_points.postal_code` (16) have length limits so a huge argument fails validation instead of being echoed or stalling the server. A per-call timeout around browser work is not added (`unresolved`).

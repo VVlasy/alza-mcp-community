@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { OUTPUT_SCHEMAS } from "./output-schemas.js";
-import type { MobileAccount } from "../domain/mobile-account.js";
+import { MUTATION_ACTIONS, type MobileAccount } from "../domain/mobile-account.js";
 import type { RegisterableTool, ToolDeps, ToolResult } from "./types.js";
-import { formatAddToCart, formatCart, formatCheckoutPreview, withConciseText } from "./account-format.js";
+import { ANONYMOUS_NOTE, formatAddToCart, formatCart, formatCheckoutPreview, formatDeliveryOptions, isAnonymousUserData, jsonResult, withConciseText } from "./account-format.js";
 
 function apiAccount(deps: ToolDeps): MobileAccount {
   if (!deps.mobileAccount) throw new Error("mobile API account tools are not configured");
@@ -10,9 +10,32 @@ function apiAccount(deps: ToolDeps): MobileAccount {
 }
 
 function result(value: unknown): ToolResult {
+  // Issue #73: the text channel is capped; structuredContent keeps the full value.
+  return jsonResult(value);
+}
+
+/**
+ * `account_status`'s view of the catalog's saved web session: its state, whose
+ * prices the catalog tools return because of it, and how to sign in again.
+ */
+async function webSessionReport(deps: ToolDeps): Promise<{ webSession?: Record<string, unknown> }> {
+  if (!deps.webSession) return {};
+  const s = await deps.webSession.status({ check: true });
+  const priceScope = s.state === "signed_in" ? "account" : s.state === "unknown" ? "unknown" : "public";
+  const notes: Partial<Record<typeof s.state, string>> = {
+    signed_out: "The saved alza.cz sign-in has expired: catalog tools return public prices, not this account's own. Ask the user to run loginCommand.",
+    absent: "No saved alza.cz sign-in: catalog tools return public prices. To see an account's own prices, the user runs loginCommand.",
+    unreadable: "The saved alza.cz sign-in file is unreadable: catalog tools return public prices. Ask the user to run loginCommand.",
+    unknown: "Could not tell whether the saved alza.cz sign-in still works; see checkError.",
+  };
+  const needsLogin = s.state === "signed_out" || s.state === "absent" || s.state === "unreadable";
   return {
-    content: [{ type: "text", text: JSON.stringify(value, null, 2) }],
-    structuredContent: value as Record<string, unknown>,
+    webSession: {
+      ...s,
+      priceScope,
+      ...(needsLogin ? { loginCommand: deps.webSession.loginCommand() } : {}),
+      ...(notes[s.state] ? { note: notes[s.state] } : {}),
+    },
   };
 }
 
@@ -22,20 +45,18 @@ const jsonObject = z.record(z.string(), z.unknown());
 const AUTH_PREREQ =
   "Requires a loaded mobile API access token — check `account_status` first; if none is loaded, run `auth_start`, have the user complete the browser sign-in, then `auth_exchange` with the returned code and state.";
 
+/** `z.enum` needs at least one member; an empty allowlist leaves an enum nothing can match. */
+function actionEnum(actions: readonly string[]) {
+  return actions.length ? z.enum(actions as [string, ...string[]]) : z.never();
+}
+
+/** The whitelisted writes `mutate_list` executes; each is also a guarded MUTATION_ACTIONS entry. */
 const LOW_RISK_ACTIONS = [
   "create", "rename", "delete", "add", "remove", "move", "set_country", "set_isic",
-  "add_gift", "add_order_service", "set_watchdog", "send_feedback", "submit_discussion", "rate_discussion",
+  "add_gift", "add_order_service", "send_feedback", "submit_discussion", "rate_discussion",
   "coupon_add", "coupon_remove", "basket_update", "basket_unlock",
   "gdpr_export",
-] as const;
-
-const HIGH_IMPACT_ACTIONS = [
-  "after_order_payment", "register", "address_create", "address_edit", "address_delete",
-  "review_submit", "subscription_activate", "subscription_update_installment", "attachment_upload",
-  "web_place_order", "web_after_order_payment",
-  // account credential/identity mutations (A14–A18, 2026-09-22)
-  "change_password", "two_factor_set", "phone_change", "email_change", "delete_account",
-] as const;
+] as const satisfies readonly (typeof MUTATION_ACTIONS)[number][];
 
 const READ_OPERATIONS = [
   "url_info", "legacy_product", "router_product", "quick_order_summary", "user_review",
@@ -80,7 +101,9 @@ export function createAccountTools(deps: ToolDeps): RegisterableTool[] {
           description:
             "Start an OAuth 2.0 PKCE sign-in for the Alza mobile API: returns an authorization URL plus a state value. " +
             "Use when `account_status` reports no loaded token, or when account tools start failing with authentication errors. " +
-            "Flow: open the returned authorization URL in a browser, sign in to Alza, the app redirects to `alza://identity?code=...&state=...` — then call `auth_exchange` with that code and this state. " +
+            "Flow: open the returned authorization URL in a browser, sign in to Alza, the app redirects to `alza://identity?code=...&state=...` — then call `auth_exchange` with that redirect URL (or its code and this state). " +
+            "Desktop browsers cannot open the `alza://` scheme, so the page appears to stall and after ~40 s shows \"Při přihlášení došlo k chybě.\" — that message is a client-side timer, not a failed sign-in. " +
+            "Tell the user to open DevTools before signing in (Network tab with \"Preserve log\" on) and copy the `alza://identity?code=...` URL from the redirect's `Location` header, or from the Console error about failing to launch `alza://`. The code is short-lived, so exchange it promptly. " +
             "This call only creates a local PKCE session: the user's credentials never enter the MCP and nothing changes on Alza's side. " +
             "Do not call it repeatedly for one sign-in — each call supersedes the previous state.",
           inputSchema: {},
@@ -101,12 +124,12 @@ export function createAccountTools(deps: ToolDeps): RegisterableTool[] {
           description:
             "Complete the OAuth 2.0 PKCE sign-in: exchange the authorization code for mobile API tokens and load them into this server. " +
             "Use immediately after the user finishes the `auth_start` flow in the browser. " +
-            "Pass exactly the `code` and `state` from the `alza://identity` redirect — never a password and never a refresh token here. " +
+            "Pass the whole `alza://identity?code=...&state=...` redirect URL as `code` (state is then read from it), or the bare `code` plus `state` — never a password and never a refresh token here. " +
             "Fails if the state does not match a pending `auth_start` session (start over from `auth_start` in that case). " +
             "Side effect: replaces the token set currently loaded in this process; afterwards account tools such as `cart`, `profile`, and `order` are authenticated.",
           inputSchema: {
-            code: z.string().min(1).describe("Authorization code from the `alza://identity` redirect (the `code` query parameter)."),
-            state: z.string().min(1).describe("State value returned by `auth_start`; must match the pending PKCE session exactly."),
+            code: z.string().min(1).describe("Authorization code from the `alza://identity` redirect (the `code` query parameter), or the full redirect URL."),
+            state: z.string().min(1).optional().describe("State value returned by `auth_start`; must match the pending PKCE session exactly. Optional when `code` is the full redirect URL."),
           },
           annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["auth_exchange"],
@@ -124,8 +147,8 @@ export function createAccountTools(deps: ToolDeps): RegisterableTool[] {
           title: "Read a raw Alza mobile API operation",
           description:
             "Read-only escape hatch for Alza mobile API operations that have no dedicated tool. " +
-            "Prefer the typed tool when one exists — `cart` (operation `basket_info`), `profile` (`user_data`), `contacts` (`contacts`), `search_products` (`search`), `list_categories` (`category`), `order` (`user_order`) — and use `mobile_read` for the rest. " +
-            "High-value operations: `router_product` {product_id} returns the full product envelope including the `parameterGroups` spec sheet (product_id is the numeric `d########` id from the product URL, e.g. 13078770 from https://www.alza.cz/...-d13078770.htm); `legacy_product` {product_id, ucik, pgrik, country} is the same with the server-required UCÍK/PGŘÍK values (copy them from a `router_product` response); also `alternatives` {product_id}, `ean_lookup`, `facets`, `hierarchical_filter`, `commodity_list(s)`, `cost_estimate`, `delivery_countries`, `web_after_payment_dialog` {order_id}, `order_part`/`order2_info` {order_id, ...}, `order_helpdesk_questions`, `user_review`, `discussion_posts`, `premium_trial`, `validate_login_name`, `validate_isic`, `o3_info`, `quick_order_summary`, `home_categories` (requires the server-side pgri/ui query values — copy them from an upstream `self` href in a navigation response, e.g. `?pgri=p__…&ui=u__…`), `zip_codes`/`web_zip_codes`, `branches`, `visitor_navigation`/`user_navigation`/`catalog_user_navigation`, `anonymous_orders`/`anonymous_order`, `url_info`. " +
+            "Prefer the typed tool when one exists — `cart` (operation `basket_info`), `profile` (`user_data`), `contacts` (`contacts`), `search_products` (`search`), `list_categories` (`category`), `order` (`user_order` {order_id, user_id} — the numeric user id from `profile`, not a 0/1 flag) — and use `mobile_read` for the rest. " +
+            "High-value operations: `router_product` {product_id} returns the full product envelope including the `parameterGroups` spec sheet (product_id is the numeric `d########` id from the product URL, e.g. 13078770 from https://www.alza.cz/...-d13078770.htm); `legacy_product` {product_id, ucik, pgrik, country} is the same with the server-required UCÍK/PGŘÍK values (copy them from a `router_product` response); also `alternatives` {commodity_id}, `ean_lookup` {ean_list}, `facets` {category_id}, `hierarchical_filter`, `commodity_lists`, `commodity_list` {list_id}, `cost_estimate`, `delivery_countries`, `web_after_payment_dialog` {order_id}, `order_part`/`after_order_payments` {order_id, part_id}, `order2_info`, `order_helpdesk_questions`, `user_review` {commodity_id}, `discussion_posts` {commodity_id}, `premium_trial` {user_id}, `validate_login_name` {email}, `validate_isic` {card_number, name}, `o3_info`, `quick_order_summary` {user_id, commodity_id, pgrik, ucik}, `user_navigation` {user_id}, `search` {search_term}, `category` {category_id}, `branches` {latitude, longitude}, `url_info` {url}, `anonymous_orders` {invoice_number}, `anonymous_order` {order_id}, `home_categories` (requires the server-side pgri/ui query values — copy them from an upstream `self` href in a navigation response, e.g. `?pgri=p__…&ui=u__…`), `zip_codes`, `web_zip_codes` {input}, `visitor_navigation`, `catalog_user_navigation`. Required arguments are checked before any request; a missing or non-numeric one is refused with an `Invalid arguments` error. " +
             "This tool never accepts arbitrary URLs or credentials, and never mutates state. " +
             "Account-scoped operations " + AUTH_PREREQ + " Returns the raw upstream envelope (`err`/`msg`/`data`); `err:1` with a `msg` is an Alza-side validation (e.g. unknown product id).",
           inputSchema: {
@@ -135,7 +158,13 @@ export function createAccountTools(deps: ToolDeps): RegisterableTool[] {
           annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["mobile_read"],
         },
-        async (args) => wrap("mobile_read", async () => result(await apiAccount(deps).read(args.operation, args.args ?? {}))),
+        async (args) => wrap("mobile_read", async () => {
+          const out = result(await apiAccount(deps).read(args.operation, args.args ?? {}));
+          if (args.operation === "user_data" && isAnonymousUserData(out.structuredContent)) {
+            out.content[0]!.text = `${ANONYMOUS_NOTE}\n\n${out.content[0]!.text}`;
+          }
+          return out;
+        }),
       );
     },
   };
@@ -148,16 +177,21 @@ export function createAccountTools(deps: ToolDeps): RegisterableTool[] {
           title: "Prepare an Alza mutation",
           description:
             "Start a two-step mutation by returning a one-time confirmation token bound to exactly one action. This call itself sends nothing to Alza. " +
-            "Use it before the high-impact typed mutations — `register` (action `register`), `address_upsert` (`address_create` or `address_edit`), `address_delete` (`address_delete`), `pay_after_order` (`after_order_payment`), `web_place_order` (`web_place_order`), `web_pay_after_order` (`web_after_order_payment`), `review_submit` (`review_submit`), `subscription_activate` (`subscription_activate`), `subscription_update_installment` (`subscription_update_installment`), `upload_attachment` (`attachment_upload`) — and before any low-risk `mutate_list` action (" + LOW_RISK_ACTIONS.map((a) => "`" + a + "`").join(", ") + "). " +
-            "Pass the returned token as `confirmation_token` on the matching call; the token is single-use and only valid for the exact action you prepared. " +
+            "Use it before the high-impact typed mutations — `register` (action `register`), `address_upsert` (`address_create` or `address_edit`), `address_delete` (`address_delete`), `pay_after_order` (`after_order_payment`), `web_place_order` (`web_place_order`), `web_pay_after_order` (`web_after_order_payment`), `cancel_order` (`cancel_order`), `review_submit` (`review_submit`), `subscription_activate` (`subscription_activate`), `subscription_update_installment` (`subscription_update_installment`), `upload_attachment` (`attachment_upload`), `watchdog_set` (`watchdog_set`), `watchdog_delete` (`watchdog_delete`) — and before any low-risk `mutate_list` action (" + LOW_RISK_ACTIONS.map((a) => "`" + a + "`").join(", ") + "). " +
+            "Pass `payload`: exactly the arguments you will send to that tool, all except `confirmation_token` (for `mutate_list`, the object you will pass as its `payload`). The token is bound to the action and to that payload — a call with different arguments is refused and spends the token. " +
+            "Pass the returned token as `confirmation_token` on the matching call; the token is single-use — the first call that presents it spends it, even if that call fails, so prepare a new one to retry — and it expires 5 minutes after it is issued (`expiresAt`). " +
+            "Each action has its own pending token: preparing the same action again replaces its earlier token, tokens prepared for other actions stay valid. " +
             "Do not use for read-only tools, and not for `add_to_cart` (which is a low-risk cart write that needs no token).",
           inputSchema: {
-            action: z.enum([...LOW_RISK_ACTIONS, ...HIGH_IMPACT_ACTIONS]).describe("Which mutation you are about to perform; the token will only be accepted by that action's tool."),
+            // The list assertMutationToken enforces, so the schema cannot drift from it (#112),
+            // narrowed by ALZA_MUTATION_ACTIONS_ALLOW.
+            action: actionEnum(deps.mobileAccount.mutationActions).describe("Which mutation you are about to perform; the token will only be accepted by that action's tool."),
+            payload: jsonObject.describe("The exact arguments of the mutation call, without `confirmation_token` — e.g. cancel_order: {order_id, part_id, hash, reason}; mutate_list coupon_add: {coupon: \"CODE\"}. Show these to the user when asking for confirmation; the call must repeat them unchanged (omitted defaulted arguments are fine)."),
           },
           annotations: { readOnlyHint: true, idempotentHint: false, destructiveHint: false, openWorldHint: false },
           outputSchema: OUTPUT_SCHEMAS["prepare_mutation"],
         },
-        async (args) => wrap("prepare_mutation", async () => result(apiAccount(deps).prepareMutation(args.action))),
+        async (args) => wrap("prepare_mutation", async () => result(apiAccount(deps).prepareMutation(args.action, args.payload))),
       );
     },
   };
@@ -170,16 +204,16 @@ export function createAccountTools(deps: ToolDeps): RegisterableTool[] {
           title: "Execute a whitelisted Alza mutation",
           description:
             "Execute one low-risk, APK-confirmed mutation using a one-time token from `prepare_mutation`. " +
-            "Use for shopping-list operations (`create`/`rename`/`delete`/`add`/`remove`/`move`), account settings (`set_country`, `set_isic`), `add_gift`, `add_order_service`, `set_watchdog`, `send_feedback`, `submit_discussion`, `rate_discussion`, coupons (`coupon_add` takes `{coupon: \"CODE\"}`; `coupon_remove` takes `{couponId: <int>}` — the id from a prior `cart` read), basket flags (`basket_update` takes `{basket_id, flag?, is_delayed_payment?}`; `basket_unlock`), and the GDPR data export (`gdpr_export` takes `{user_id}` — queues the XML personal-data export to the account's own login email, 202 Accepted; read `gdpr_info` first). " +
+            "Use for shopping-list operations (`create`/`rename`/`delete`/`add`/`remove`/`move`), account settings (`set_country`, `set_isic`), `add_gift`, `add_order_service`, `send_feedback`, `submit_discussion`, `rate_discussion`, coupons (`coupon_add` takes `{coupon: \"CODE\"}`; `coupon_remove` takes `{couponId: <int>}` — the id from a prior `cart` read), basket flags (`basket_update` takes `{basket_id, flag?, is_delayed_payment?}`; `basket_unlock`), and the GDPR data export (`gdpr_export` takes `{user_id}` — queues the XML personal-data export to the account's own login email, 202 Accepted; read `gdpr_info` first). " +
             "Do not use for high-impact mutations (order, payment, registration, address, review, subscription, attachment) — each has its own typed tool with its own token. " +
             "The `payload` fields must match the mobile DTO for the chosen action exactly. " +
             "Side effect: persists the change on the user's Alza account. Example: `mutate_list({action: \"coupon_add\", confirmation_token: \"...\", payload: {coupon: \"WELCOME10\"}})`.",
           inputSchema: {
-            action: z.enum(LOW_RISK_ACTIONS).describe("Which whitelisted mutation to execute; determines the expected `payload` shape."),
-            confirmation_token: z.string().min(32).describe("One-time token from `prepare_mutation` prepared with this same `action`."),
+            action: actionEnum(LOW_RISK_ACTIONS.filter((a) => deps.mobileAccount.mutationActions.includes(a))).describe("Which whitelisted mutation to execute; determines the expected `payload` shape."),
+            confirmation_token: z.string().min(32).describe("One-time token from `prepare_mutation` prepared with this same `action` and this same `payload`."),
             payload: jsonObject.describe("Mutation payload matching the mobile DTO for `action`, e.g. coupon_add: {coupon: \"CODE\"}; coupon_remove: {couponId: 123}; basket_update: {basket_id: 1, flag: true}."),
           },
-          annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: true },
+          annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: true, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["mutate_list"],
         },
         async (args) => wrap("mutate_list", async () => result(await apiAccount(deps).mutateList(args.action, args.confirmation_token, args.payload))),
@@ -192,17 +226,18 @@ export function createAccountTools(deps: ToolDeps): RegisterableTool[] {
       return server.registerTool(
         "account_status",
         {
-          title: "Check mobile API auth status",
+          title: "Check sign-in status (mobile API token and web session)",
           description:
-            "Report the mobile API token state in this server process: `authenticated` (a non-expired access token is loaded), `tokenLoaded`, `tokenExpiresAt`/`tokenExpired`, `canRefresh` (an expired token is renewed automatically on the next account call) and `lastRefreshError`. " +
-            "Use as a first check before account-scoped tools (`cart`, `profile`, `order`, `add_to_cart`), or to diagnose \"not authenticated\" failures. " +
-            "If `authenticated` is false and `canRefresh` is false, or `lastRefreshError` is set, run `auth_start`, have the user complete the browser sign-in, then `auth_exchange`. " +
-            "Read-only; no network call.",
+            "Report whether a mobile API access token is loaded in this server process, and when it expires (`expiresAt`, `expired`) if that is known. An expired token is refreshed automatically before the next account call when a refresh token is loaded. " +
+            "Also reports `webSession`, the saved alza.cz web sign-in (`--login`) the catalog tools use for the account's own prices: `state` \"signed_in\", \"signed_out\" (expired: catalog prices are public; tell the user to run `loginCommand`), \"absent\" (never signed in; prices are public), \"unreadable\", \"disabled\" or \"unknown\". " +
+            "Use as a first check before account-scoped tools (`cart`, `profile`, `order`, `add_to_cart`), to diagnose \"not authenticated\" failures, or when catalog prices look like public prices. " +
+            "If no token is loaded, run `auth_start`, have the user complete the browser sign-in, then `auth_exchange`. " +
+            "Read-only. No network call, except one alza.cz page load to check a saved web session whose state is not known yet.",
           inputSchema: {},
-          annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
+          annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["account_status"],
         },
-        async () => wrap("account_status", async () => result(apiAccount(deps).status())),
+        async () => wrap("account_status", async () => result({ ...apiAccount(deps).status(), ...(await webSessionReport(deps)) })),
       );
     },
   };
@@ -238,8 +273,8 @@ export function createAccountTools(deps: ToolDeps): RegisterableTool[] {
             "Use when the user wants a product put into their Alza account; pass `quantity` (default 1, max 99). " +
             "Side effect: mutates the cart — the item stays there until removed or ordered (there is no basket-remove tool). " +
             "Do not use for the separate HATEOAS web checkout cart — that is `web_add_to_cart` (does not share state with this tool; see its description). " +
-            "Binding guard: before adding, the server checks the cart is bound to the signed-in user; Alza answers an expired or missing token with an anonymous visitor cart (`user_id: -1`), so the server refreshes the token once and, if still anonymous, fails with an error instead of adding to an anonymous cart. " +
-            "Set ALZA_ALLOW_ANONYMOUS=true on the server to allow the anonymous, visitor-keyed (Balancer-Guid) cart that `delivery_options` + `web_place_order` use (docs/gap-analysis.md G1/G5). " +
+            "LIVE NOTE (2026-09-26): despite the usual auth prerequisite, this call also succeeds with no OAuth token loaded — it falls back to an anonymous, visitor-keyed (Balancer-Guid) WCF cart (`user_id: -1`). With a token loaded, an anonymous answer means the token is stale: it is refreshed before the call when expired, and an anonymous answer to a loaded token is reported as an error (not retried) so nothing lands in the visitor cart unnoticed. " +
+            "That anonymous cart is exactly what `delivery_options` + `web_place_order` need for the working (non-500) anonymous order pipeline — do NOT use `checkout_preview`/`place_order` for anonymous checkout, their `sendOrder3` step 500s unconditionally (https://github.com/lukabudik/alza-mcp-community/blob/main/docs/gap-analysis.md G1/G5). " +
             AUTH_PREREQ + " The response echoes the added line and the new basket count; verify with `cart` if in doubt. Example: `add_to_cart({code: \"RI054b1\", quantity: 1})`.",
           inputSchema: {
             code: z.string().min(1).describe("Alza product code, e.g. 'RI054b1' (the `code` field from `search_products`)."),
@@ -271,7 +306,7 @@ export function createAccountTools(deps: ToolDeps): RegisterableTool[] {
           annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["delivery_options"],
         },
-        async (args) => wrap("delivery_options", async () => result(await apiAccount(deps).deliveryOptions(args.selected_delivery_option_id))),
+        async (args) => wrap("delivery_options", async () => withConciseText(await apiAccount(deps).deliveryOptions(args.selected_delivery_option_id), formatDeliveryOptions)),
       );
     },
   };
@@ -281,16 +316,16 @@ export function createAccountTools(deps: ToolDeps): RegisterableTool[] {
       return server.registerTool(
         "select_pickup_point",
         {
-          title: "Select an AlzaBox / pickup point",
+          title: "Delivery → payment associations (does NOT pick a pickup point)",
           description:
-            "Associate a chosen pickup point (AlzaBox parcel shop or AlzaShop) with the current checkout by submitting the mobile API's DeliveryPaymentAssociation payload. " +
-            "Use after `delivery_options` has returned the association object and the user has picked a concrete pickup point. " +
-            "The `association` object must be copied verbatim from the current `delivery_options` response — never hand-craft it. " +
-            "Caveat (2026-09-26): in an anonymous (no-token) session, `delivery_options`' delivery entries carry null `beforeSelectAction`/`afterSelectAction` — no association form to copy — and a hand-crafted `getDeliveryAssociations`-shaped payload returns what looks like a payment-fee list, not per-location AlzaBox associations. Not yet re-verified against a real authenticated session where the server-driven form may differ; treat this tool's AlzaBox flow as unresolved pending that re-test (see docs/gap-analysis.md), and prefer the live-verified `add_to_cart` → `delivery_options` → `web_pickup_places` → `web_place_order` chain for a working AlzaBox order end to end. " +
-            "Side effect: updates the delivery selection for the current checkout session (does not submit the order — that is `place_order` or `web_place_order`). " +
+            "Despite the name, this tool does not select an AlzaBox or pickup point. It POSTs a delivery selection to the mobile `getDeliveryAssociations` route and returns the payment methods that work with that delivery, each with the resulting delivery price (`data[]`: payment `id` such as 103/143/144/203, `price`, `paymentPrice`, `isLowCredit`, `isHidden`). " +
+            "This was re-tested live on 2026-10-06 against an authenticated cart. All 127 entries in `delivery_options` (115 deliveries across 2 groups plus 12 payments) had null `beforeSelectAction`/`afterSelectAction`, so the server never provides a pickup-point association form. The authenticated response was the same payment-association list the anonymous run returned on 2026-09-26 (https://github.com/lukabudik/alza-mcp-community/blob/main/docs/gap-analysis.md, https://github.com/lukabudik/alza-mcp-community/blob/main/docs/live-evidence/select-pickup-point-auth-retest-2026-10-06.md). " +
+            "To actually pick an AlzaBox or pickup point and order, use `add_to_cart`, then `delivery_options` (read `orderId`/`groupId` from the AlzaBox option's `deliveryOption.href`), then `web_pickup_places` (choose a place), then `web_place_order` with that place's `parcel_shop_id`. " +
+            "Use this tool only to check which payment methods (and delivery fee) apply to a delivery you already know. The payload is `{cardId: 0, deliveryGroups: [{deliveryGroupId, deliveryId, parcelShopId, deliveryServicesIds: [], timeFrameId: 0, timeSlotId: 0}]}`, built from the `delivery_options`/`cart` ids. " +
+            "No change to the cart, delivery, or payment selection was observed (2026-10-06), and the call never submits an order. " +
             AUTH_PREREQ,
           inputSchema: {
-            association: jsonObject.describe("The DeliveryPaymentAssociation object copied from the `delivery_options` response for the chosen pickup point."),
+            association: jsonObject.describe("Delivery selection: `{cardId: 0, deliveryGroups: [{deliveryGroupId, deliveryId, parcelShopId, deliveryServicesIds: [], timeFrameId: 0, timeSlotId: 0}]}`, with ids from `delivery_options`/`cart`."),
           },
           annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["select_pickup_point"],
@@ -310,12 +345,13 @@ export function createAccountTools(deps: ToolDeps): RegisterableTool[] {
             "Run the read-side of the mobile checkout (sendOrder1 + delivery/payment-group reads) and return a one-time checkout token plus totals. " +
             "Use after `delivery_options`/`select_pickup_point` to preview fees and the final order shape before committing, and to obtain the token that `place_order` requires. " +
             "This never submits the order. " +
+            "Not read-only: it runs Alza's first checkout step (`sendOrder1`, which starts the server-side checkout state that `place_order` continues) and replaces any earlier checkout token (valid 5 minutes). " +
             "Requires a non-empty cart. " +
-            AUTH_PREREQ + " Note: the mobile submission step (`sendOrder3`) currently returns HTTP 500 (docs/gap-analysis.md G1/G5) — the known-working submission path is `web_place_order`.",
+            AUTH_PREREQ + " Note: the mobile submission step (`sendOrder3`) currently returns HTTP 500 (https://github.com/lukabudik/alza-mcp-community/blob/main/docs/gap-analysis.md G1/G5) — the known-working submission path is `web_place_order`.",
           inputSchema: {
             selected_delivery_option_id: z.number().int().optional().describe("Delivery option id from `delivery_options` to preview that specific delivery method. Omit for the server default."),
           },
-          annotations: { readOnlyHint: true, idempotentHint: false, destructiveHint: false, openWorldHint: true },
+          annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["checkout_preview"],
         },
         async (args) => wrap("checkout_preview", async () => withConciseText(await apiAccount(deps).previewOrder(args.selected_delivery_option_id), formatCheckoutPreview)),
@@ -333,7 +369,7 @@ export function createAccountTools(deps: ToolDeps): RegisterableTool[] {
             "Submit an order through the mobile API's multi-step sequence using a checkout token from `checkout_preview` plus the three explicit payloads (`delivery_payment`, `user_info`, `complete_order`) copied from the preview/delivery responses. " +
             "Use only when the user has explicitly confirmed the purchase. " +
             "High-impact, money-relevant side effect: creates a real Alza order. " +
-            "Known issue: the mobile `sendOrder3` step currently returns HTTP 500 (docs/gap-analysis.md G1/G5) — for a known-working submission path prefer `web_place_order` (legacy web WCF). " +
+            "Known issue: the mobile `sendOrder3` step currently returns HTTP 500 (https://github.com/lukabudik/alza-mcp-community/blob/main/docs/gap-analysis.md G1/G5) — for a known-working submission path prefer `web_place_order` (legacy web WCF). " +
             AUTH_PREREQ,
           inputSchema: {
             confirmation_token: z.string().min(32).describe("Checkout token from `checkout_preview` (one-time)."),
@@ -415,10 +451,10 @@ export function createAccountTools(deps: ToolDeps): RegisterableTool[] {
           description:
             "Read the live chatbotapi.alza.cz navigation for the current visitor (row W18): chatbotInitializeChatAction / chatbotReinitializeChatAction / metadata / rating actions with their server-provided hrefs and parameters. " +
             "Use when inspecting what Alza's live chatbot offers for a page, or before `chat_send` to discover the current actions. " +
-            "The `country` query field is required by the server (defaults to CZ). " +
+            "The `country` query field is required by the server (defaults to the configured storefront, ALZA_BASE_URL). " +
             "Read-only; no token required.",
           inputSchema: {
-            country: z.string().length(2).optional().describe("2-letter country code, e.g. 'CZ'. Defaults to CZ."),
+            country: z.string().length(2).optional().describe("2-letter country code, e.g. 'CZ' or 'SK'. Defaults to the configured storefront (ALZA_BASE_URL)."),
           },
           annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true },
           outputSchema: OUTPUT_SCHEMAS["chat_navigation"],
@@ -442,7 +478,7 @@ export function createAccountTools(deps: ToolDeps): RegisterableTool[] {
             "Example: `chat_send({page_type: 1, initial_input: 'Is this in stock?'})`.",
           inputSchema: {
             page_type: z.number().int().min(1).max(30).describe("Page context code: 1=product detail, 5=Order1, 6=Order2, 24=Order4 (2026-09-09 capture)."),
-            country: z.string().length(2).optional().describe("2-letter country code, e.g. 'CZ'."),
+            country: z.string().length(2).optional().describe("2-letter country code, e.g. 'CZ' or 'SK'. Defaults to the configured storefront (ALZA_BASE_URL)."),
             referrer: z.string().max(500).optional().describe("Referrer URL for the chat context, if known."),
             initial_input: z.string().max(2000).optional().describe("The user's first message text (initialInput)."),
             force_initialize: z.boolean().optional().describe("Force a fresh chat initialization instead of reusing the session."),
