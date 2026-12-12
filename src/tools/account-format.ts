@@ -276,7 +276,10 @@ export function formatOrderDocument(env: unknown): string {
   if (str(top.href)) {
     try { lines.push(`source host: ${new URL(String(top.href)).hostname}`); } catch { /* metadata only */ }
   }
-  if (typeof top.base64 === "string") lines.push("", "The binary body is in structuredContent.base64 (not repeated in this text).");
+  if (typeof top.pdfText === "string") {
+    const pages = num(top.pdfPages);
+    lines.push("", `## PDF text${pages !== undefined ? ` (${pages} page${pages === 1 ? "" : "s"})` : ""}${top.pdfTextTruncated === true ? ", truncated" : ""}`, capText(top.pdfText, TEXT_CHANNEL_LIMIT - 2_000));
+  } else if (typeof top.base64 === "string") lines.push("", "The binary body is in structuredContent.base64 (not repeated in this text).");
   else if (typeof top.text === "string") lines.push("", "## Text body", capText(top.text, TEXT_CHANNEL_LIMIT - 2_000));
   return lines.join("\n");
 }

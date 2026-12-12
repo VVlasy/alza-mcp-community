@@ -665,6 +665,12 @@ export class MobileAccount {
     }
     const out = await this.api.downloadDocument(href);
     const name = typeof document.name === "string" ? document.name : null;
+    // Deploy patch: ALZA_PDF_MODE=text returns the extracted PDF text instead of a
+    // multi-hundred-KB base64 blob a chat model cannot use. `href` stays in the result.
+    if ((process.env.ALZA_PDF_MODE ?? "base64").toLowerCase() === "text" && typeof out.base64 === "string") {
+      const text = await pdfText(out.base64);
+      if (text) return { name, ...out, base64: null, ...text };
+    }
     return { name, ...out };
   }
 
@@ -1144,4 +1150,18 @@ export class MobileAccount {
     const finished = await this.api.finishOrder(completeOrder);
     return { selectedDeliveryPayment: selected, userInfoResult: user, approval: approved, orderFinished: finished };
   }
+}
+
+const PDF_TEXT_MAX_CHARS = 20_000;
+
+/** Extract the text of a base64 PDF (deploy patch, ALZA_PDF_MODE=text). Returns
+ * undefined when the body is not a PDF, so other binaries keep their base64. */
+export async function pdfText(base64: string): Promise<{ pdfPages: number; pdfText: string; pdfTextTruncated: boolean } | undefined> {
+  const bytes = Buffer.from(base64, "base64");
+  if (bytes.subarray(0, 5).toString("latin1") !== "%PDF-") return undefined;
+  const { extractText, getDocumentProxy } = await import("unpdf");
+  const pdf = await getDocumentProxy(new Uint8Array(bytes));
+  const { totalPages, text } = await extractText(pdf, { mergePages: true });
+  const clean = text.replace(/[ \t]+\n/g, "\n").trim();
+  return { pdfPages: totalPages, pdfText: clean.slice(0, PDF_TEXT_MAX_CHARS), pdfTextTruncated: clean.length > PDF_TEXT_MAX_CHARS };
 }

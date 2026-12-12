@@ -177,6 +177,10 @@ export const ORDER_DOCUMENT = z
     text: z.string().nullable().optional(),
     /** Base64 body for binary content (PDF and friends). */
     base64: z.string().nullable().optional(),
+    /** Deploy patch (ALZA_PDF_MODE=text): extracted PDF text instead of base64. */
+    pdfText: z.string().optional(),
+    pdfPages: z.number().int().optional(),
+    pdfTextTruncated: z.boolean().optional(),
   })
   .passthrough()
   .describe("Downloaded order document: metadata plus text or base64 content (max 8 MiB).");
