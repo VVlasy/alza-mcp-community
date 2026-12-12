@@ -1,13 +1,23 @@
 import { randomBytes, createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Page } from "playwright";
 import { AppActionExecutor, type ExecuteAppActionOptions, type FetchLike, type ServerAppAction } from "./app-action.js";
+import { AlzaError, AuthenticationError, ConfigurationError, OutcomeUnknownError, UserError } from "./errors.js";
+import { TransportUnavailableError } from "./impersonate-transport.js";
+import { cultureOf, findLocale, type Locale } from "./locale.js";
 import { log } from "./logger.js";
+import { proxyConfigured } from "./proxy.js";
 
 export interface MobileApiOptions {
   baseUrl?: string;
+  /** Storefront whose `country` query field and Accept-Language the API sends.
+   * The webapi/chatbotapi hosts are shared by every storefront and pick the
+   * shop from `country` (live-verified 2026-10-12: `country=SK` answers with
+   * `eshopUrl=https://www.alza.sk/`). Default: the locale of `baseUrl`, else CZ. */
+  locale?: Pick<Locale, "countryCode" | "acceptLanguage">;
   visitorId?: string;
   userId?: number;
   /** Structural browser-page host (satisfied by AlzaBrowser). When wired, same-origin
@@ -28,11 +38,21 @@ export interface MobileApiOptions {
    * fingerprint). Falls back to global fetch when absent.
    */
   fetchImpl?: FetchLike;
+  /**
+   * Auto-load the OAuth token store (ALZA_TOKEN_FILE). Default true (stdio,
+   * single user). The Streamable HTTP transport passes false unless the
+   * operator explicitly opts in, because the store is single-user by design
+   * and must never be shared by every session of a multi-user host.
+   * Tokens refreshed in-process are written back to the same file (atomic,
+   * mode 0600) only when they were loaded from it — never with
+   * ALZA_TOKEN_FILE=none or `loadTokenFile: false`.
+   */
+  loadTokenFile?: boolean;
 }
 
 /** fetch-shaped transport (the sidecar adapter satisfies this). */
 export interface HttpFetch {
-  (url: string, init: { method?: string; headers?: Record<string, string>; body?: string | null }): Promise<{
+  (url: string, init: { method?: string; headers?: Record<string, string>; body?: string | null; redirect?: "follow" | "manual" }): Promise<{
     status: number;
     text(): Promise<string>;
     /** Binary-safe body (the CF sidecar adapter provides this). */
@@ -61,12 +81,23 @@ interface OidcDiscovery {
   code_challenge_methods_supported?: string[];
 }
 
+const DEFAULT_API_LOCALE = { countryCode: "CZ", acceptLanguage: "cs-CZ,cs;q=0.9,en;q=0.8" };
+
+/** `country` for the account writes (2FA, phone, email, account deletion, watchdog
+ * create/delete, basket unlock). They are live-verified on CZ only, so they keep the
+ * pre-locale value on every storefront until someone verifies them elsewhere;
+ * reads follow the storefront (`MobileApi.country`). */
+const ACCOUNT_WRITE_COUNTRY = "CZ";
+
 export class MobileApi {
   /** Alza host family allowed for server-provided document downloads (OR10).
    * Live invoices serve from `pdf.alza.cz`; the API hosts are www/m/webapi/api. */
   static readonly DOCUMENT_HOSTS = new Set(["alza.cz", "www.alza.cz", "m.alza.cz", "webapi.alza.cz", "api.alza.cz", "pdf.alza.cz"]);
 
   readonly baseUrl: string;
+  /** Upper-case storefront country sent as the `country` query field (CZ, SK, …). */
+  readonly country: string;
+  private readonly acceptLanguage: string;
   readonly visitorId: string;
   readonly userId?: number;
   private readonly browser?: BrowserPageHost;
@@ -74,126 +105,158 @@ export class MobileApi {
   private readonly fetchImpl?: FetchLike;
   private accessToken?: string;
   private refreshToken?: string;
+  /** Access-token expiry (epoch ms) from the JWT `exp`, else `expires_in`. */
+  private accessTokenExpiresAt?: number;
+  /** Shared in-flight refresh: parallel 401s must not each spend the refresh token. */
+  private refreshing?: Promise<boolean>;
+  /** Refresh token whose last refresh failed — no proactive retries with it. */
+  private failedRefreshToken?: string;
+  /** Token store the current tokens came from; refreshed tokens are written back here. */
+  private tokenFile?: string;
+  private persistQueue: Promise<void> = Promise.resolve();
   private pendingOAuth?: OAuthStart;
   private pendingCodeVerifier?: string;
   private oidc?: OidcDiscovery;
 
-  /** Refresh this long before `exp`, so no request goes out with an expired bearer. */
-  private static readonly REFRESH_SKEW_MS = 60_000;
-  private refreshInFlight?: Promise<boolean>;
-  private lastRefreshError?: string;
-
-  /** `exp` of the loaded access token (ms since epoch); undefined when absent or not a JWT. */
-  get tokenExpiresAtMs(): number | undefined {
-    return jwtExpiryMs(this.accessToken);
-  }
-
-  /** True only when an access token is loaded AND not past its `exp`. Alza answers an
-   * expired bearer with HTTP 200 as an anonymous visitor (user_id -1), never 401, so
-   * token presence alone says nothing about being signed in. */
   get isAuthenticated(): boolean {
-    if (!this.accessToken) return false;
-    const exp = this.tokenExpiresAtMs;
-    return exp === undefined || exp > Date.now();
-  }
-
-  get hasAccessToken(): boolean {
     return Boolean(this.accessToken);
   }
 
-  get canRefresh(): boolean {
-    return Boolean(this.refreshToken);
+  /** Expiry of the loaded access token, when known. `expired` includes the
+   * refresh skew, i.e. it is true when the next request refreshes first. */
+  get tokenExpiry(): { expiresAt?: string; expired?: boolean } {
+    if (!this.accessToken || this.accessTokenExpiresAt === undefined) return {};
+    return { expiresAt: new Date(this.accessTokenExpiresAt).toISOString(), expired: this.accessTokenExpired() };
   }
 
-  /** Reason the last refresh attempt failed; cleared on a successful refresh or sign-in. */
-  get refreshError(): string | undefined {
-    return this.lastRefreshError;
-  }
-
-  /** Refresh proactively when the access token is expired or within REFRESH_SKEW_MS of `exp`.
-   * Relying on 401 does not work: Alza silently downgrades an expired bearer to anonymous. */
-  async ensureFreshToken(): Promise<void> {
-    if (!this.accessToken || !this.refreshToken) return;
-    const exp = this.tokenExpiresAtMs;
-    if (exp === undefined || exp - Date.now() > MobileApi.REFRESH_SKEW_MS) return;
-    await this.refreshAccessToken();
+  private accessTokenExpired(): boolean {
+    return this.accessTokenExpiresAt !== undefined && Date.now() >= this.accessTokenExpiresAt - TOKEN_EXPIRY_SKEW_MS;
   }
 
   constructor(opts: MobileApiOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? process.env.ALZA_API_BASE_URL ?? "https://www.alza.cz").replace(/\/$/, "");
+    const locale = opts.locale ?? findLocale(this.baseUrl) ?? DEFAULT_API_LOCALE;
+    this.country = locale.countryCode.toUpperCase();
+    this.acceptLanguage = locale.acceptLanguage;
     this.browser = opts.browser;
     this.httpFetch = opts.httpFetch;
     this.fetchImpl = opts.fetchImpl;
-    const stored = this.readStoredTokens();
+    const loaded = opts.loadTokenFile === false ? undefined : MobileApi.readStoredTokens();
+    const stored = loaded?.tokens;
     const explicitVisitor = opts.visitorId ?? process.env.ALZA_VISITOR_ID;
     this.visitorId = explicitVisitor ?? stored?.visitor_id ?? randomUUID();
     this.userId = opts.userId;
-    if (stored?.access_token) this.accessToken = stored.access_token;
+    if (stored?.access_token) {
+      this.accessToken = stored.access_token;
+      this.accessTokenExpiresAt = jwtExpiryMs(stored.access_token) ?? storedExpiryMs(stored);
+    }
     if (stored?.refresh_token) this.refreshToken = stored.refresh_token;
+    if (loaded && (stored?.access_token || stored?.refresh_token)) this.tokenFile = loaded.file;
   }
 
   /** Read an OAuth token stored by `scripts/alza-auth-login*` (ALZA_TOKEN_FILE, default ~/.alza-mcp/tokens.json).
    * Set ALZA_TOKEN_FILE=none to opt out. */
-  private static tokenFile(): string | undefined {
+  private static tokenStorePath(): string | undefined {
     if (process.env.ALZA_TOKEN_FILE === "none") return undefined;
     return process.env.ALZA_TOKEN_FILE ?? join(homedir(), ".alza-mcp", "tokens.json");
   }
 
-  /** Persist the current token set (atomic write, mode 0600) so other sessions and restarts reuse it.
-   * Only active when ALZA_PERSIST_TOKENS=true; upstream behaviour (in-memory only) is the default. */
-  private persistTokens(): void {
-    if (!/^(1|true|yes)$/i.test(process.env.ALZA_PERSIST_TOKENS ?? "")) return;
-    const file = MobileApi.tokenFile();
-    if (!file) return;
-    try {
-      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-      const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-      writeFileSync(tmp, JSON.stringify({ access_token: this.accessToken, refresh_token: this.refreshToken, visitor_id: this.visitorId, saved_at: new Date().toISOString() }), { mode: 0o600 });
-      renameSync(tmp, file);
-    } catch (err) {
-      log.warn("token persist failed", { error: (err as Error).message });
-    }
-  }
-
-  private readStoredTokens(): { access_token?: string; refresh_token?: string; visitor_id?: string } | undefined {
-    const file = MobileApi.tokenFile();
+  private static readStoredTokens(): { file: string; tokens: StoredTokens } | undefined {
+    const file = MobileApi.tokenStorePath();
     if (!file) return undefined;
     try {
-      return JSON.parse(readFileSync(file, "utf8")) as { access_token?: string; refresh_token?: string; visitor_id?: string };
+      const tokens = JSON.parse(readFileSync(file, "utf8")) as unknown;
+      if (!tokens || typeof tokens !== "object" || Array.isArray(tokens)) return undefined;
+      return { file, tokens: tokens as StoredTokens };
     } catch { return undefined; /* no readable token store — remain unauthenticated */ }
   }
 
-  /** Request to the Alza identity server. Plain fetch first; on a Cloudflare challenge (HTTP 403)
-   * retry from inside a real browser page on the identity origin, which clears the challenge and
-   * then issues the same request same-origin with the clearance cookie. */
-  private async identityRequest(url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string }): Promise<{ status: number; text: string }> {
-    const plain = await fetch(url, { method: init.method, headers: init.headers, body: init.body });
-    const plainText = await plain.text();
-    if (plain.status !== 403 || !this.browser) return { status: plain.status, text: plainText };
-    log.info("identity request challenged; retrying via browser", { host: new URL(url).host, path: new URL(url).pathname });
-    const origin = new URL(url).origin;
-    return this.browser.withPage(async (page) => {
-      await page.goto(`${origin}/.well-known/openid-configuration`, { waitUntil: "domcontentloaded", timeout: 30_000 });
-      for (let i = 0; i < 12; i++) {
-        const body = await page.evaluate(() => (globalThis as unknown as { document?: { body?: { innerText?: string } } }).document?.body?.innerText ?? "");
-        if (body.trim().startsWith("{")) break;
-        await page.waitForTimeout(2_500);
+  /** Write refreshed tokens back to the store they were loaded from, so a restart
+   * does not begin with an expired access token (or a spent refresh token, if the
+   * IdP rotates it). Atomic: a temp file created 0600 in the same directory is
+   * renamed over the store. Other fields in the store (scope, token_type, …) are
+   * kept. Failures are logged, never thrown — the in-memory session still works. */
+  private persistTokens(expiresIn: number | undefined): Promise<void> {
+    const file = this.tokenFile;
+    if (!file || !this.accessToken) return Promise.resolve();
+    const update: StoredTokens = {
+      access_token: this.accessToken,
+      ...(this.refreshToken ? { refresh_token: this.refreshToken } : {}),
+      ...(expiresIn !== undefined ? { expires_in: expiresIn } : {}),
+      obtained_at: new Date().toISOString(),
+    };
+    const write = async () => {
+      let existing: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(await readFile(file, "utf8")) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) existing = parsed as Record<string, unknown>;
+      } catch { /* missing or unreadable store — write a fresh one */ }
+      const next = { ...existing, ...update, visitor_id: typeof existing.visitor_id === "string" ? existing.visitor_id : this.visitorId };
+      await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+      const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+      try {
+        await writeFile(tmp, JSON.stringify(next, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+        await chmod(tmp, 0o600);
+        await rename(tmp, file);
+      } catch (err) {
+        await rm(tmp, { force: true });
+        throw err;
       }
-      // Browser-controlled headers (user-agent, cookies) are not overridable from fetch; drop them.
-      const headers = Object.fromEntries(Object.entries(init.headers).filter(([k]) => !["user-agent", "cookie"].includes(k.toLowerCase())));
-      return page.evaluate(async ({ u, method, headers, body }) => {
-        const r = await fetch(u, { method, headers, body, credentials: "include" });
-        return { status: r.status, text: await r.text() };
-      }, { u: url, method: init.method, headers, body: init.body });
+    };
+    // Serialise writes so an older refresh can never land after a newer one.
+    this.persistQueue = this.persistQueue.then(write).catch((err: unknown) => {
+      log.warn("mobile-api: could not persist refreshed tokens to the token store", { error: String(err) });
     });
+    return this.persistQueue;
+  }
+
+  /** identity.alza.cz sits behind the same Cloudflare bot wall as www/webapi, so the
+   * OAuth endpoints need the Chrome-fingerprint transport too — a plain fetch gets a
+   * 403 managed challenge and authentication can never start. Normalises the sidecar
+   * reply to the `{ok, status, json}` shape the OAuth callers already expect. */
+  private async oauthFetch(
+    url: string,
+    init: { method?: string; headers?: Headers | Record<string, string>; body?: string } = {},
+  ): Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }> {
+    if (!this.httpFetch) {
+      assertDirectFetchAllowed("OAuth");
+      return fetch(url, init as RequestInit);
+    }
+    const headers: Record<string, string> = {};
+    if (init.headers instanceof Headers) {
+      for (const [k, v] of init.headers.entries()) headers[k] = v;
+    } else if (init.headers) {
+      Object.assign(headers, init.headers);
+    }
+    try {
+      const res = await this.httpFetch(url, { method: init.method ?? "GET", headers, body: init.body ?? null });
+      const text = await res.text();
+      return { ok: res.status >= 200 && res.status < 300, status: res.status, json: async () => JSON.parse(text) as unknown };
+    } catch (err) {
+      // Same contract as performRequest: the sidecar is optional (no python3 / curl_cffi,
+      // or it died), so a transport failure degrades to plain fetch instead of failing auth —
+      // unless the request may already have been sent (token POSTs are single-use) or a
+      // proxy is configured (plain fetch would bypass it).
+      this.assertFallbackAllowed(init.method ?? "GET", url, err);
+      if (proxyConfigured()) throw proxyBypassRefused(err);
+      log.warn("mobile-api: cf transport failed for OAuth, falling back", { url, error: String(err) });
+      return fetch(url, init as RequestInit);
+    }
   }
 
   async discovery(): Promise<OidcDiscovery> {
     if (this.oidc) return this.oidc;
     const authority = process.env.ALZA_OAUTH_AUTHORITY ?? "https://identity.alza.cz";
-    const response = await this.identityRequest(`${authority}/.well-known/openid-configuration`, { method: "GET", headers: { accept: "application/json", "user-agent": "Alza/2026.15.0 (Android)", "accept-language": "cs-CZ,cs;q=0.9,en;q=0.8", "x-correlation-id": randomUUID(), "Balancer-Guid": this.visitorId } });
-    if (response.status < 200 || response.status >= 300) throw new Error(`OAuth discovery failed with HTTP ${response.status}`);
-    this.oidc = JSON.parse(response.text) as OidcDiscovery;
+    const response = await this.oauthFetch(`${authority}/.well-known/openid-configuration`, { headers: { accept: "application/json", "user-agent": "Alza/2026.15.0 (Android)", "accept-language": this.acceptLanguage, "x-correlation-id": randomUUID(), "Balancer-Guid": this.visitorId } });
+    if (!response.ok) {
+      // Best-effort, matching scripts/alza-auth-login.mjs: the only values taken from
+      // discovery are the authorize and token endpoints, and both callers already carry
+      // the APK defaults. Throwing here made those fallbacks unreachable, so a
+      // challenged discovery GET killed the whole flow instead of degrading.
+      log.warn("OAuth discovery failed; falling back to APK default endpoints", { status: response.status });
+      return {};
+    }
+    this.oidc = await response.json() as OidcDiscovery;
     return this.oidc;
   }
 
@@ -211,8 +274,8 @@ export class MobileApi {
       code_challenge: challenge,
       state,
       nonce: base64Url(randomBytes(32)),
-      countryCode: process.env.ALZA_COUNTRY ?? "CZ",
-      culture: process.env.ALZA_CULTURE ?? "cs-CZ",
+      countryCode: process.env.ALZA_COUNTRY ?? this.country,
+      culture: process.env.ALZA_CULTURE ?? cultureOf(this.acceptLanguage),
     });
     const authorizationEndpoint = discovery.authorization_endpoint ?? "https://identity.alza.cz/connect/authorize";
     const out = { authorizationUrl: `${authorizationEndpoint}?${params}`, state };
@@ -232,7 +295,23 @@ export class MobileApi {
     return v === "" ? undefined : v;
   }
 
-  async exchangeOAuthCode(code: string, state: string): Promise<{ authenticated: true; expiresIn?: number }> {
+  /** Accepts either a bare authorization code or the whole `alza://identity?code=…&state=…`
+   * redirect. Desktop browsers cannot open the `alza://` scheme, so users copy that URL out of
+   * DevTools; pasting it as-is avoids a manual split. A state inside the URL must agree with
+   * an explicitly passed one. */
+  static parseOAuthRedirect(codeOrUrl: string, state?: string): { code: string; state?: string } {
+    const raw = codeOrUrl.trim();
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) && !raw.includes("code=")) return { code: raw, state };
+    const query = new URLSearchParams(raw.includes("?") ? raw.slice(raw.indexOf("?") + 1) : raw);
+    const code = query.get("code");
+    if (!code) throw new Error("The pasted redirect URL does not contain a `code` parameter");
+    const urlState = query.get("state") ?? undefined;
+    if (state && urlState && state !== urlState) throw new Error("OAuth state in the redirect URL does not match the `state` argument");
+    return { code, state: state ?? urlState };
+  }
+
+  async exchangeOAuthCode(codeOrUrl: string, explicitState?: string): Promise<{ authenticated: true; expiresIn?: number }> {
+    const { code, state } = MobileApi.parseOAuthRedirect(codeOrUrl, explicitState);
     const pending = this.pendingOAuth;
     if (!pending || pending.state !== state) throw new Error("OAuth state is missing or does not match");
     const verifier = this.pendingCodeVerifier;
@@ -241,86 +320,123 @@ export class MobileApi {
     const tokenEndpoint = discovery.token_endpoint ?? "https://identity.alza.cz/connect/token";
     const secret = MobileApi.clientSecret();
     const body = new URLSearchParams({ grant_type: "authorization_code", client_id: process.env.ALZA_OAUTH_CLIENT_ID ?? "alza_Android", code, redirect_uri: process.env.ALZA_OAUTH_REDIRECT_URI ?? "alza://identity", code_verifier: verifier, ...(secret ? { client_secret: secret } : {}) });
-    const res = await this.identityRequest(tokenEndpoint, { method: "POST", headers: Object.fromEntries(this.mobileHeaders({ "content-type": "application/x-www-form-urlencoded", accept: "application/json" }).entries()), body: body.toString() });
-    if (res.status < 200 || res.status >= 300) throw new Error(`OAuth token exchange failed with HTTP ${res.status}: ${res.text.replace(/\s+/g, " ").slice(0, 200)}`);
-    const json = JSON.parse(res.text) as { access_token?: string; refresh_token?: string; expires_in?: number };
+    const res = await this.oauthFetch(tokenEndpoint, { method: "POST", headers: this.mobileHeaders({ "content-type": "application/x-www-form-urlencoded", accept: "application/json" }), body: body.toString() });
+    if (!res.ok) throw new Error(`OAuth token exchange failed with HTTP ${res.status}`);
+    const json = await res.json() as { access_token?: string; refresh_token?: string; expires_in?: number };
     if (!json.access_token) throw new Error("OAuth response did not contain an access token");
     this.accessToken = json.access_token;
     this.refreshToken = json.refresh_token;
+    this.accessTokenExpiresAt = expiryFrom(json.access_token, json.expires_in);
+    // A new in-process sign-in (possibly another account) is not written over the
+    // token store this process loaded; only that store's own session is persisted.
+    // ALZA_PERSIST_SIGNIN=1 opts in: the operator signs in through this process (e.g.
+    // a long-lived remote deployment) and the store is where that session belongs.
+    this.tokenFile = process.env.ALZA_PERSIST_SIGNIN === "1" ? MobileApi.tokenStorePath() : undefined;
     this.pendingOAuth = undefined;
     this.pendingCodeVerifier = undefined;
-    this.lastRefreshError = undefined;
-    this.persistTokens();
+    await this.persistTokens(json.expires_in);
     return { authenticated: true, expiresIn: json.expires_in };
   }
 
-  /** Single-flight: concurrent callers share one refresh, so a rotating refresh token is
-   * never spent twice. */
+  /** Refresh the access token. Concurrent callers share one in-flight refresh,
+   * so parallel 401s spend the refresh token once (it may be one-time-use). */
   async refreshAccessToken(): Promise<boolean> {
-    this.refreshInFlight ??= this.doRefresh().finally(() => {
-      this.refreshInFlight = undefined;
-    });
-    return this.refreshInFlight;
+    if (!this.refreshing) {
+      this.refreshing = this.doRefreshAccessToken().finally(() => { this.refreshing = undefined; });
+    }
+    return this.refreshing;
   }
 
-  private async doRefresh(): Promise<boolean> {
-    // Another session may already have rotated the refresh token; prefer the persisted one.
-    const stored = this.readStoredTokens();
-    if (stored?.refresh_token && stored.refresh_token !== this.refreshToken) {
-      this.refreshToken = stored.refresh_token;
-      if (stored.access_token) this.accessToken = stored.access_token;
-    }
-    if (!this.refreshToken) {
-      this.lastRefreshError = "no refresh token loaded";
-      return false;
-    }
+  private async doRefreshAccessToken(): Promise<boolean> {
+    const used = this.refreshToken;
+    if (!used) return false;
+    const ok = await this.redeemRefreshToken(used);
+    this.failedRefreshToken = ok ? undefined : used;
+    return ok;
+  }
+
+  private async redeemRefreshToken(refreshToken: string): Promise<boolean> {
     const discovery = await this.discovery();
     const tokenEndpoint = discovery.token_endpoint ?? "https://identity.alza.cz/connect/token";
     const body = new URLSearchParams({
       grant_type: "refresh_token",
       client_id: process.env.ALZA_OAUTH_CLIENT_ID ?? "alza_Android",
-      refresh_token: this.refreshToken,
+      refresh_token: refreshToken,
       ...(MobileApi.clientSecret() ? { client_secret: MobileApi.clientSecret()! } : {}),
     });
-    const res = await this.identityRequest(tokenEndpoint, { method: "POST", headers: Object.fromEntries(this.mobileHeaders({ "content-type": "application/x-www-form-urlencoded", accept: "application/json" }).entries()), body: body.toString() });
-    if (res.status < 200 || res.status >= 300) {
-      let reason = "";
-      try { reason = String((JSON.parse(res.text) as { error?: unknown }).error ?? ""); } catch { /* non-JSON body */ }
-      this.lastRefreshError = `token endpoint HTTP ${res.status}${reason ? ` (${reason})` : ""}`;
-      log.warn("token refresh failed", { status: res.status, error: reason || undefined });
-      return false;
-    }
-    let json: { access_token?: string; refresh_token?: string };
-    try { json = JSON.parse(res.text); } catch {
-      this.lastRefreshError = "token endpoint returned non-JSON";
-      return false;
-    }
-    if (!json.access_token) {
-      this.lastRefreshError = "token endpoint returned no access_token";
-      return false;
-    }
+    const res = await this.oauthFetch(tokenEndpoint, { method: "POST", headers: this.mobileHeaders({ "content-type": "application/x-www-form-urlencoded", accept: "application/json" }), body: body.toString() });
+    if (!res.ok) return false;
+    const json = await res.json() as { access_token?: string; refresh_token?: string; expires_in?: number };
+    if (!json.access_token) return false;
     this.accessToken = json.access_token;
     this.refreshToken = json.refresh_token ?? this.refreshToken;
-    this.lastRefreshError = undefined;
-    this.persistTokens();
-    const exp = this.tokenExpiresAtMs;
-    log.info("token refreshed", { expiresAt: exp !== undefined ? new Date(exp).toISOString() : undefined });
+    this.accessTokenExpiresAt = expiryFrom(json.access_token, json.expires_in);
+    await this.persistTokens(json.expires_in);
     return true;
   }
 
+  /** Refresh before sending when the loaded access token is expired or about to
+   * be: the legacy restservice routes answer an expired token with HTTP 200 and an
+   * anonymous envelope instead of 401, so waiting for a 401 is not enough. A
+   * refresh token that already failed is not retried proactively. */
+  private async ensureFreshAccessToken(): Promise<void> {
+    if (!this.accessToken || !this.refreshToken || !this.accessTokenExpired()) return;
+    if (this.failedRefreshToken === this.refreshToken) return;
+    try {
+      await this.refreshAccessToken();
+    } catch (err) {
+      log.warn("mobile-api: proactive token refresh failed", { error: String(err) });
+    }
+  }
+
+  /** May a sidecar failure be retried over another transport? Only idempotent
+   * GET/HEAD requests, or requests that provably never left this process
+   * (TransportUnavailableError). Anything else may already have reached Alza —
+   * replaying it could pay, order or delete twice. */
+  private assertFallbackAllowed(method: string, url: string, err: unknown): void {
+    if (isReplaySafe(method, url) || isPreSendFailure(err)) return;
+    throw new OutcomeUnknownError(method.toUpperCase(), displayTarget(url), err);
+  }
+
   async request<T = unknown>(path: string, init: RequestInit = {}): Promise<T> {
-    await this.ensureFreshToken();
     // Absolute URLs (cross-host families like chatbotapi.alza.cz, row W18) bypass the base.
     const url = /^https?:\/\//.test(path) ? path : `${this.baseUrl}${path}`;
     const method = init.method ?? "GET";
     const body = init.body == null ? null : String(init.body);
     const freshHeaders = () => Object.fromEntries(this.mobileHeaders(init.headers as unknown as Headers).entries());
 
-    const raw = await this.performRequest(url, method, body, init, freshHeaders);
-    let value: unknown;
-    try { value = raw.text ? JSON.parse(raw.text) : null; } catch { value = raw.text; }
-    if (raw.status < 200 || raw.status >= 300) {
-      throw new Error(`Alza API ${method} ${path} failed with HTTP ${raw.status}: ${summarize(value)}`);
+    await this.ensureFreshAccessToken();
+    const send = async () => {
+      const sentWith = this.accessToken;
+      const raw = await this.performRequest(url, method, body, init, freshHeaders);
+      let value: unknown;
+      try { value = raw.text ? JSON.parse(raw.text) : null; } catch { value = raw.text; }
+      if (raw.status < 200 || raw.status >= 300) {
+        throw apiHttpFailure(method, url, raw.status, value);
+      }
+      return { value, sentWith };
+    };
+    const first = await send();
+    let value = first.value;
+    if (first.sentWith && isLegacyRestRoute(url) && !LEGACY_CATALOG_READ_ROUTE.test(url) && isAnonymousEnvelope(value)) {
+      // The legacy restservice routes answer a stale token with 200 + user_id -1
+      // instead of 401. Renew the token (or pick up one a parallel request already
+      // renewed), then retry reads once; never replay a write.
+      const renewed = this.accessToken !== first.sentWith || (Boolean(this.refreshToken) && (await this.refreshAccessToken()));
+      if (!isReplaySafe(method, url)) {
+        throw new AuthenticationError(
+          `Alza answered ${method} ${path} as an anonymous visitor (user_id -1) although an access token is loaded; the token ${renewed ? "has now been refreshed" : "could not be refreshed"}. ` +
+            "The request was NOT retried. It may have been applied to the anonymous visitor basket instead of the account — check `cart` before retrying." +
+            (renewed ? "" : " Sign in again with `auth_start` → `auth_exchange`."),
+        );
+      }
+      if (!renewed) {
+        throw new AuthenticationError(`Alza answered ${path} as an anonymous visitor (user_id -1): the loaded access token is expired or rejected and could not be refreshed. Sign in again with \`auth_start\` → \`auth_exchange\`.`);
+      }
+      value = (await send()).value;
+      if (isAnonymousEnvelope(value)) {
+        throw new AuthenticationError(`Alza still answered ${path} as an anonymous visitor (user_id -1) after the access token was refreshed. Sign in again with \`auth_start\` → \`auth_exchange\`.`);
+      }
     }
     return value as T;
   }
@@ -328,7 +444,11 @@ export class MobileApi {
   /** Transport order: Chrome-fingerprint sidecar (bypasses the Cloudflare bot
    * wall, no browser needed) → plain fetch → in-page browser fetch (last
    * resort; the wall's JS has already run in that context). A 401 triggers a
-   * token refresh + retry within the same transport. */
+   * token refresh + retry within the same transport.
+   *
+   * A sidecar failure falls back only when that cannot duplicate a side effect
+   * (see assertFallbackAllowed). With ALZA_PROXY_URL set, the un-proxied plain
+   * fetch is skipped: the (proxied) browser is the only fallback. */
   private async performRequest(
     url: string,
     method: string,
@@ -346,22 +466,40 @@ export class MobileApi {
     };
 
     const withRefresh = async (kind: "cf" | "plain") => {
+      const sentWith = this.accessToken;
       let raw = await doOnce(kind, freshHeaders());
-      if (raw.status === 401 && this.refreshToken && (await this.refreshAccessToken())) {
-        raw = await doOnce(kind, freshHeaders());
+      if (raw.status === 401 && this.refreshToken) {
+        // Another request may have refreshed while this one was in flight: retry
+        // with that token instead of spending the refresh token again.
+        const renewed = (this.accessToken !== undefined && this.accessToken !== sentWith) || (await this.refreshAccessToken());
+        if (renewed) raw = await doOnce(kind, freshHeaders());
       }
       return raw;
     };
 
+    let cfAnswer: { status: number; text: string } | undefined;
+    let cfError: unknown;
     if (this.httpFetch) {
       try {
         const raw = await withRefresh("cf");
         // Bot-wall despite the fingerprint, or a real API answer: only the
         // wall deserves the browser retry (same semantics as before).
         if (!this.isBotChallenge(raw.status, raw.text)) return { ...raw, via: "cf" };
+        cfAnswer = raw;
       } catch (err) {
-        log.warn("mobile-api: cf transport failed, falling back", { url, error: String(err) });
+        // Our own typed errors (e.g. an ambiguous token refresh) are final.
+        if (err instanceof AlzaError) throw err;
+        this.assertFallbackAllowed(method, url, err);
+        cfError = err;
+        log.warn("mobile-api: cf transport failed, falling back", { url, error: String(err), to: proxyConfigured() ? "browser (ALZA_PROXY_URL set)" : "plain fetch" });
       }
+    }
+
+    if (proxyConfigured()) {
+      const viaBrowser = await this.fetchViaBrowser(url, init, new Headers(freshHeaders()));
+      if (viaBrowser) return { status: viaBrowser.status, text: await viaBrowser.text(), via: "browser" };
+      if (cfAnswer) return { ...cfAnswer, via: "cf" };
+      throw proxyBypassRefused(cfError ?? new Error("the Chrome-fingerprint sidecar is not available"));
     }
 
     const plain = await withRefresh("plain");
@@ -424,8 +562,9 @@ export class MobileApi {
   }
 
   async executeAppAction(action: ServerAppAction, options: ExecuteAppActionOptions = {}): Promise<unknown> {
-    await this.ensureFreshToken();
-    const executor = new AppActionExecutor({ baseUrl: this.baseUrl, visitorId: this.visitorId, userId: this.userId, authorizationToken: this.accessToken, fetchImpl: this.fetchImpl });
+    await this.ensureFreshAccessToken();
+    if (!this.fetchImpl) assertDirectFetchAllowed("AppAction execution");
+    const executor = new AppActionExecutor({ baseUrl: this.baseUrl, visitorId: this.visitorId, userId: this.userId, authorizationToken: this.accessToken, fetchImpl: this.fetchImpl, acceptLanguage: this.acceptLanguage });
     return executor.execute(action, options);
   }
 
@@ -434,7 +573,7 @@ export class MobileApi {
     headers.set("accept", headers.get("accept") ?? "application/json");
     headers.set("content-type", headers.get("content-type") ?? "application/json");
     headers.set("user-agent", headers.get("user-agent") ?? "Alza/2026.15.0 (Android)");
-    headers.set("accept-language", headers.get("accept-language") ?? "cs-CZ,cs;q=0.9,en;q=0.8");
+    headers.set("accept-language", headers.get("accept-language") ?? this.acceptLanguage);
     headers.set("Balancer-Guid", this.visitorId);
     headers.set("x-correlation-id", headers.get("x-correlation-id") ?? randomUUID());
     if (this.accessToken) headers.set("authorization", `Bearer ${this.accessToken}`);
@@ -451,6 +590,12 @@ export class MobileApi {
 
   async eanLookup(eans: string[]): Promise<unknown> {
     return this.request("/services/restservice.svc/v1/getProductByEANlist", { method: "POST", body: JSON.stringify({ eanList: eans }) });
+  }
+
+  /** Search-box suggestions (live-verified 2026-10-06): anonymous webapi GET, no token. */
+  async whisper(searchTerm: string): Promise<unknown> {
+    const q = `country=${this.country}&visitor=${encodeURIComponent(this.visitorId)}&searchTerm=${encodeURIComponent(searchTerm)}`;
+    return this.request(`https://webapi.alza.cz/api/anonymous/search/whisperer/v1/whisper?${q}`);
   }
 
   async search(searchTerm: string, page = 0): Promise<unknown> {
@@ -512,7 +657,7 @@ export class MobileApi {
   // webapi.alza.cz and requires the country query field (www 404s at the router; a bare
   // webapi GET → 400 "The Country field is required.").
   async userNavigation(userId: string, eshopUrl?: string): Promise<unknown> {
-    const query = new URLSearchParams({ country: "CZ" });
+    const query = new URLSearchParams({ country: this.country });
     if (eshopUrl) query.set("eshopUrl", eshopUrl);
     return this.request(`https://webapi.alza.cz/api/users/${encodeURIComponent(userId)}/mainNavigation?${query}`);
   }
@@ -532,8 +677,10 @@ export class MobileApi {
   // is SPA-404 on www and policy-403 on webapi; the app actually reads reviews from server-provided
   // hrefs (webapi.alza.cz/api/catalog/commodities/{id}/reviews — live-verified 200, includes the
   // user's own review with a templated userReviewActions form when one exists).
-  async commodityReviews(commodityId: number): Promise<unknown> {
-    return this.request(`https://webapi.alza.cz/api/catalog/commodities/${commodityId}/reviews?country=CZ&limit=5`);
+  async commodityReviews(commodityId: number, opts: { limit?: number; offset?: number } = {}): Promise<unknown> {
+    const limit = opts.limit ?? 5;
+    const offset = opts.offset ? `&offset=${opts.offset}` : "";
+    return this.request(`https://webapi.alza.cz/api/catalog/commodities/${commodityId}/reviews?country=${this.country}&limit=${limit}${offset}`);
   }
 
   async discussionPosts(commodityId: number, pageStart = 0, options: { parentId?: number; showOnlyWithoutAnswer?: boolean; orderBy?: number } = {}): Promise<unknown> {
@@ -556,14 +703,13 @@ export class MobileApi {
   async addGift(payload: { rangeIdsGiftCodes: Array<{ priceRangeId: number; giftCodes: string[] }> }): Promise<unknown> { return this.request("/services/restservice.svc/v2/addGift", { method: "POST", body: JSON.stringify(payload) }); }
   // Live correction (2026-09-10, row O9): the first path segment binds to orderItemId (Int32) per server ModelState.
   async addOrderService(orderItemId: string | number, enabled: boolean, selected: boolean): Promise<unknown> { return this.request(`/services/restservice.svc/v1/addOrderService/${orderItemId}/${enabled ? 1 : 0}/${selected ? 1 : 0}`); }
-  async setWatchdog(payload: { commodityId: number; email: string; isTrackingStock: boolean; price?: number }): Promise<unknown> { return this.request("/api/watchdog/v1", { method: "POST", body: JSON.stringify(payload) }); }
   async sendFeedback(payload: { text: string; email?: string; info: string }): Promise<unknown> { return this.request("/services/restservice.svc/v1/feedback", { method: "POST", body: JSON.stringify(payload) }); }
 
   async orderHelpdeskQuestions(): Promise<unknown> { return this.request("/api/orders/v1/helpdesk/questions"); }
 
   async visitorNavigation(): Promise<unknown> {
     // Live correction (2026-09-10, row C13): webapi host + required country query field.
-    return this.request(`https://webapi.alza.cz/api/visitors/${encodeURIComponent(this.visitorId)}/mainNavigation?country=CZ`);
+    return this.request(`https://webapi.alza.cz/api/visitors/${encodeURIComponent(this.visitorId)}/mainNavigation?country=${this.country}`);
   }
 
   async branches(latitude: number, longitude: number): Promise<unknown> {
@@ -582,7 +728,15 @@ export class MobileApi {
 
   async anonymousOrders(invoiceNumber: string): Promise<unknown> { return this.request(`/api/anonymous/v1/orders?invoiceNumber=${encodeURIComponent(invoiceNumber)}`); }
   async anonymousOrder(orderId: string): Promise<unknown> { return this.request(`/api/anonymous/v1/orders/${encodeURIComponent(orderId)}`); }
-  async userOrder(userFlag: number, orderId: string, initialCreated = false): Promise<unknown> { return this.request(`/api/users/${userFlag}/v1/orders/${encodeURIComponent(orderId)}${initialCreated ? "?initialCreated=1" : ""}`); }
+  /** OR1 (corrected 2026-10-07, issue #60): the path segment is the numeric
+   * Alza user id — the same `/api/users/{userId}/v1/orders/…` family as the
+   * archive/search reads, whose `self.href` links point here. The old code put
+   * the APK's 0/1 scope flag in that segment, which Alza answers with 403. */
+  async userOrder(userId: string, orderId: string, initialCreated = false): Promise<unknown> {
+    const query = new URLSearchParams({ country: this.country });
+    if (initialCreated) query.set("initialCreated", "1");
+    return this.request(`/api/users/${encodeURIComponent(userId)}/v1/orders/${encodeURIComponent(orderId)}?${query}`);
+  }
   async orderPart(orderId: string, partId: string): Promise<unknown> { return this.request(`/api/v1/orders/${encodeURIComponent(orderId)}/${encodeURIComponent(partId)}`); }
 
   /** OR11 (order cancellation, live-verified 2026-09-06/2026-09-16 and again
@@ -602,7 +756,7 @@ export class MobileApi {
     });
   }
   async orderAddInfo(): Promise<unknown> { return this.request("/services/restservice.svc/v2/getOrderAddInfo?isGiftsEnabled=true"); }
-  async order2Info(country = "CZ"): Promise<unknown> {
+  async order2Info(country = this.country): Promise<unknown> {
     // Live correction (2026-09-09): requestModel.Country is required (HTTP 400 without).
     return this.request(`/services/restservice.svc/v8/getOrder2Info?country=${encodeURIComponent(country)}`);
   }
@@ -631,7 +785,7 @@ export class MobileApi {
   async updateBasket(basketId: number, flag: boolean, isDelayedPayment = false): Promise<unknown> {
     return this.request(`/services/restservice.svc/v2/updBasket/${encodeURIComponent(basketId)}/${flag ? 1 : 0}?isDelayedPayment=${isDelayedPayment ? "true" : "false"}`);
   }
-  async unlockBasket(country = "CZ"): Promise<unknown> {
+  async unlockBasket(country = ACCOUNT_WRITE_COUNTRY): Promise<unknown> {
     // Live correction (2026-09-09): GET (POST → 405) and requestModel.Country is required.
     return this.request(`/services/restservice.svc/v1/unlockbasket?country=${encodeURIComponent(country)}`);
   }
@@ -699,8 +853,8 @@ export class MobileApi {
   }
 
   async webCart(basketId: number): Promise<{ cart: unknown; items: unknown }> {
-    const cart = await this.request(`/api/v1/visitors/${this.visitorId}/baskets/${basketId}/checkout/cart?country=CZ`);
-    const items = await this.request(`/api/v1/anonymous/baskets/${basketId}/checkout/cart/items?country=CZ`);
+    const cart = await this.request(`/api/v1/visitors/${this.visitorId}/baskets/${basketId}/checkout/cart?country=${this.country}`);
+    const items = await this.request(`/api/v1/anonymous/baskets/${basketId}/checkout/cart/items?country=${this.country}`);
     return { cart, items };
   }
 
@@ -720,7 +874,7 @@ export class MobileApi {
    * needs `ListCategoryId` in the body (an empty array works without product
    * context) and returns `{configuration {configId, teamName, welcomeText,
    * sessionExist, messages…}, showChat}`. */
-  async chatNavigation(country = "CZ"): Promise<unknown> {
+  async chatNavigation(country = this.country): Promise<unknown> {
     return this.request(`https://chatbotapi.alza.cz/api/visitors/${this.visitorId}/v1/navigation?country=${encodeURIComponent(country)}`);
   }
 
@@ -737,7 +891,7 @@ export class MobileApi {
    * `productFilterType` is a hidden form field with the fixed value 0. */
   async orderSearch(userId: string, searchTerm: string): Promise<unknown> {
     const body = new URLSearchParams({ searchTerm, productFilterType: "0" }).toString();
-    return this.request(`/api/users/${encodeURIComponent(userId)}/v1/orders/search/results?country=CZ`, {
+    return this.request(`/api/users/${encodeURIComponent(userId)}/v1/orders/search/results?country=${this.country}`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body,
@@ -768,10 +922,26 @@ export class MobileApi {
    * Live-verified 2026-09-24 on disposable account 100000002: 200 with empty
    * `value[]` + `paging` for both `hideCancelledOrders` variants
    * (`docs/live-evidence/task6b-remaining-candidates-2026-09-24.json`). */
-  async orderArchive(userId: string, hideCancelledOrders = false, limit?: number): Promise<unknown> {
+  async orderArchive(userId: string, hideCancelledOrders = false, limit?: number, offset?: number): Promise<unknown> {
     const q = new URLSearchParams({ hideCancelledOrders: hideCancelledOrders ? "true" : "false", productFilterType: "0" });
     if (limit !== undefined) q.set("limit", String(limit));
+    if (offset !== undefined) q.set("offset", String(offset));
     return this.request(`/api/users/${encodeURIComponent(userId)}/v1/orders/archive?${q.toString()}`);
+  }
+
+  /** K1 (typed, issue #72): warranty-claim lists. The `warrantyClaims` section
+   * links `activeWarrantyClaims` → `.../v1/warrantyClaims/active` and
+   * `archiveWarrantyClaims` → `.../v1/warrantyClaims/archive` (both probed live
+   * 2026-09-22: 200, `docs/live-evidence/task5-a17-or6-or10-k2-2026-09-22.md`). */
+  async warrantyClaims(userId: string, scope: "active" | "archive"): Promise<unknown> {
+    return this.request(`/api/users/${encodeURIComponent(userId)}/v1/warrantyClaims/${scope}?country=${this.country}`);
+  }
+
+  /** S1 (typed, issue #72): the subscription section that the authenticated
+   * main navigation links as `userSubscription` (webapi host, observed live
+   * 2026-09-22 in `docs/live-evidence/task6-orders-sub-2026-09-22.json`). */
+  async userSubscription(userId: string): Promise<unknown> {
+    return this.request(`https://webapi.alza.cz/api/users/${encodeURIComponent(userId)}/v1/subscription?country=${this.country}`);
   }
 
   /** A17 (2026-09-22): the "Osobní údaje" section — APK `PersonalGdprDetails`
@@ -779,7 +949,7 @@ export class MobileApi {
    * Live-verified 2026-09-22 (200 with both actions; sibling probes 404 — the
    * route is exactly `userAccount/personalDetails`). */
   async userAccountPersonalDetails(userId: string): Promise<unknown> {
-    return this.request(`https://webapi.alza.cz/api/users/${encodeURIComponent(userId)}/v1/userAccount/personalDetails?country=CZ`);
+    return this.request(`https://webapi.alza.cz/api/users/${encodeURIComponent(userId)}/v1/userAccount/personalDetails?country=${this.country}`);
   }
 
   /** A17 (2026-09-22): the GDPR export dialog — APK `AccountGdprDialog`
@@ -819,7 +989,7 @@ export class MobileApi {
    * probe, `userAccount2FaInfo` changeAction): `PATCH /api/users/{id}/v1/account?country=CZ`
    * with the JSON-Patch-shaped body `{op:"replace", path:"/2faEnabled", value:<bool>}`. */
   async setTwoFactor(userId: string, enabled: boolean): Promise<unknown> {
-    return this.request(`https://www.alza.cz/api/users/${encodeURIComponent(userId)}/v1/account?country=CZ`, {
+    return this.request(`https://www.alza.cz/api/users/${encodeURIComponent(userId)}/v1/account?country=${ACCOUNT_WRITE_COUNTRY}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ op: "replace", path: "/2faEnabled", value: enabled }),
@@ -830,7 +1000,7 @@ export class MobileApi {
    * (`userAccountChangePhoneDialog` form): `PATCH /api/users/{id}/v1/account?country=CZ`
    * with `{op:"replace", path:"/phone", value:<phone>}`. */
   async changePhone(userId: string, phone: string): Promise<unknown> {
-    return this.request(`https://www.alza.cz/api/users/${encodeURIComponent(userId)}/v1/account?country=CZ`, {
+    return this.request(`https://www.alza.cz/api/users/${encodeURIComponent(userId)}/v1/account?country=${ACCOUNT_WRITE_COUNTRY}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ op: "replace", path: "/phone", value: phone }),
@@ -841,7 +1011,7 @@ export class MobileApi {
    * (`userAccountChangeEmailDialog` form): `PATCH /api/users/{id}/v1/account?country=CZ`
    * with `{op:"replace", path:"/email", value:<email>}`. */
   async changeEmail(userId: string, email: string): Promise<unknown> {
-    return this.request(`https://www.alza.cz/api/users/${encodeURIComponent(userId)}/v1/account?country=CZ`, {
+    return this.request(`https://www.alza.cz/api/users/${encodeURIComponent(userId)}/v1/account?country=${ACCOUNT_WRITE_COUNTRY}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ op: "replace", path: "/email", value: email }),
@@ -851,12 +1021,52 @@ export class MobileApi {
   /** A18 (2026-09-22): delete the account (irreversible). Live route
    * (`personalDetails.deleteAccountAction` → `deleteValidations` →
    * `deleteUserAccountAction`): `DELETE /api/users/{id}/v1/account?country=cz`
-   * with `{acknowledgeAndDelete:true}`. */
+   * with `{acknowledgeAndDelete:true}`. The country is lower-case on purpose:
+   * that is what the live action sends, unlike the other account routes. */
   async deleteAccount(userId: string): Promise<unknown> {
-    return this.request(`https://www.alza.cz/api/users/${encodeURIComponent(userId)}/v1/account?country=cz`, {
+    return this.request(`https://www.alza.cz/api/users/${encodeURIComponent(userId)}/v1/account?country=${ACCOUNT_WRITE_COUNTRY.toLowerCase()}`, {
       method: "DELETE",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ acknowledgeAndDelete: true }),
+    });
+  }
+
+  /** B9 family (live-verified 2026-10-06): the per-product watchdog dialog
+   * (`productAvailabilityWatchdogDialog`). Carries the create form (POST
+   * `webapi.alza.cz/api/watchdog/v1`, fields commodityId/email/isTrackingStock/
+   * price with `max` = current price, email pre-filled with the login address)
+   * and, once a watchdog exists for the product, a `deleteAction`
+   * (`removeProductAvailabilityWatchdog`, DELETE `.../watchdog/v1/{watchdogId}`). */
+  async watchdogDialog(userId: string, commodityId: number): Promise<unknown> {
+    return this.request(`/api/v1/users/${encodeURIComponent(userId)}/products/${encodeURIComponent(commodityId)}/watchdogDialog?country=${this.country}`);
+  }
+
+  /** B9a (live-verified 2026-10-06): the user's watchdog list
+   * (`userWatchDogsCommodities`, from the user navigation's `watchDogs` link).
+   * Paged `{emptyInfo, paging, value[]}`; each item carries `updateForm`
+   * (PATCH `.../watchdog/v1/{watchdogId}`) and `deleteAction`. */
+  async watchdogList(userId: string, limit?: number): Promise<unknown> {
+    const q = new URLSearchParams({ country: this.country });
+    if (limit !== undefined) q.set("limit", String(limit));
+    return this.request(`/api/users/${encodeURIComponent(userId)}/v1/watchDogs/commodities?${q.toString()}`);
+  }
+
+  /** B9 (live-verified 2026-10-06): create a watchdog — the dialog form's
+   * target. 200 with `{watchdogId, commodityId, isTrackingStock, price, created,
+   * actions:{delete, update}}` (the response also echoes the email). */
+  async watchdogCreate(userId: string, payload: { commodityId: number; email: string; isTrackingStock: boolean; price: number | null }): Promise<unknown> {
+    return this.request(`https://webapi.alza.cz/api/watchdog/v1?country=${ACCOUNT_WRITE_COUNTRY}&commodityClientId=${encodeURIComponent(userId)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  /** B9b (live-verified 2026-10-06): delete a watchdog — the dialog's
+   * `deleteAction` target. 2xx with an empty body. */
+  async watchdogDelete(userId: string, watchdogId: string): Promise<unknown> {
+    return this.request(`https://webapi.alza.cz/api/watchdog/v1/${encodeURIComponent(watchdogId)}?country=${ACCOUNT_WRITE_COUNTRY}&commodityClientId=${encodeURIComponent(userId)}`, {
+      method: "DELETE",
     });
   }
 
@@ -875,11 +1085,11 @@ export class MobileApi {
       throw new Error(`document host is not an allowed Alza origin: ${u.hostname} (allowed: ${[...MobileApi.DOCUMENT_HOSTS].join(", ")})`);
     }
     const MAX_BYTES = 8 * 1024 * 1024;
-    await this.ensureFreshToken();
+    await this.ensureFreshAccessToken();
     const headers: Record<string, string> = {
       accept: "application/pdf, application/json, application/xml, text/plain, application/octet-stream",
       "user-agent": "Alza/2026.17.0 (Android)",
-      "accept-language": "cs-CZ,cs;q=0.9,en;q=0.8",
+      "accept-language": this.acceptLanguage,
       "Balancer-Guid": this.visitorId,
     };
     if (this.accessToken) headers.authorization = `Bearer ${this.accessToken}`;
@@ -888,8 +1098,13 @@ export class MobileApi {
     let contentType: string | null;
     let buf: Buffer;
     if (this.httpFetch) {
-      const r = await this.httpFetch(u.toString(), { method: "GET", headers });
+      const r = await this.httpFetch(u.toString(), { method: "GET", headers, redirect: "manual" });
       status = r.status;
+      if (status >= 300 && status < 400) {
+        // Never follow with the bearer token attached (same rule as the direct-fetch path).
+        const location = r.header?.("location") ?? null;
+        throw new Error(`document download redirected to a non-allowlisted location: ${location ?? "(unknown)"}`);
+      }
       if (r.arrayBuffer) {
         contentType = r.header?.("content-type") ?? null;
         buf = Buffer.from(await r.arrayBuffer());
@@ -898,6 +1113,7 @@ export class MobileApi {
         buf = Buffer.from(await r.text(), "utf8");
       }
     } else {
+      assertDirectFetchAllowed("document download");
       const r = await fetch(u.toString(), { method: "GET", headers, redirect: "manual" });
       status = r.status;
       contentType = r.headers.get("content-type") ?? null;
@@ -974,6 +1190,127 @@ export class MobileApi {
 
 interface RawHttp { status: number; text: string; via: "cf" | "plain" | "browser"; }
 
+interface StoredTokens {
+  access_token?: string;
+  refresh_token?: string;
+  visitor_id?: string;
+  expires_in?: number | null;
+  /** ISO timestamp (scripts/alza-auth-*) of when the access token was issued. */
+  obtained_at?: string;
+}
+
+/** Refresh this long before the access token's real expiry. */
+const TOKEN_EXPIRY_SKEW_MS = 60_000;
+
+function isIdempotentMethod(method: string): boolean {
+  const m = method.toUpperCase();
+  return m === "GET" || m === "HEAD";
+}
+
+/** Legacy restservice writes that are sent as GET (coupon, basket flag/unlock,
+ * order service, discussion rating). Their method looks idempotent, so they are
+ * named here to keep them out of every automatic replay. */
+const LEGACY_GET_WRITE_ROUTE = /\/services\/restservice\.svc\/v\d+\/(?:addcoupon|delcoupon|updBasket|unlockbasket|addOrderService|rateCommodityDiscussionPosts)(?:[/?]|$)/i;
+
+/** May this request be sent a second time without risk of applying twice? */
+function isReplaySafe(method: string, url: string): boolean {
+  return isIdempotentMethod(method) && !LEGACY_GET_WRITE_ROUTE.test(url);
+}
+
+/** Anonymous catalog reads on the legacy restservice. Their answer is valid for
+ * a visitor, so a user_id -1 envelope there is not treated as a stale token:
+ * the data is returned as before instead of spending a refresh or raising a
+ * sign-in error (POST search/EAN/filter reads included). */
+const LEGACY_CATALOG_READ_ROUTE = /\/services\/restservice\.svc\/v\d+\/(?:search|category|alternatives|params|getProductByEANlist|hierarchicalFilter|getCommodityDiscussionPosts|getAllDeliveryCountries|getZipCodes)(?:[/?]|$)/i;
+
+function isPreSendFailure(err: unknown): boolean {
+  return err instanceof TransportUnavailableError || (err instanceof Error && err.name === "TransportUnavailableError");
+}
+
+/** Host + path for error messages (no query string). */
+function displayTarget(url: string): string {
+  try {
+    const u = new URL(url);
+    return `${u.host}${u.pathname}`;
+  } catch {
+    return url.split("?")[0] ?? url;
+  }
+}
+
+function proxyBypassRefused(cause: unknown): ConfigurationError {
+  return new ConfigurationError(
+    `ALZA_PROXY_URL is set, so alza-mcp-community does not fall back to an un-proxied connection, and the proxied Chrome-fingerprint transport failed: ${(cause instanceof Error ? cause.message : String(cause)).replace(/\.+\s*$/, "")}. ` +
+      "Check that the proxy is reachable and its credentials are right, and that the curl_cffi sidecar is installed (scripts/ensure-cf-venv.sh).",
+    cause,
+  );
+}
+
+/** With ALZA_PROXY_URL set, a request must not go out over an un-proxied native
+ * fetch just because the (proxied) sidecar is disabled (ALZA_CF_TRANSPORT=0). */
+function assertDirectFetchAllowed(what: string): void {
+  if (proxyConfigured()) throw proxyBypassRefused(new Error(`the Chrome-fingerprint sidecar is not available for ${what}`));
+}
+
+/** JWT `exp` claim in epoch ms; undefined for opaque or malformed tokens. */
+function jwtExpiryMs(token: string): number | undefined {
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[1]) return undefined;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as { exp?: unknown };
+    return typeof payload.exp === "number" && Number.isFinite(payload.exp) ? payload.exp * 1000 : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function storedExpiryMs(stored: StoredTokens): number | undefined {
+  if (typeof stored.expires_in !== "number" || typeof stored.obtained_at !== "string") return undefined;
+  const obtained = Date.parse(stored.obtained_at);
+  return Number.isFinite(obtained) ? obtained + stored.expires_in * 1000 : undefined;
+}
+
+function expiryFrom(accessToken: string, expiresIn: number | undefined): number | undefined {
+  return jwtExpiryMs(accessToken) ?? (typeof expiresIn === "number" ? Date.now() + expiresIn * 1000 : undefined);
+}
+
+function isLegacyRestRoute(url: string): boolean {
+  return /\/services\/restservice\.svc\//i.test(url);
+}
+
+/** The legacy restservice envelopes carry `user_id` at the top level (getUserData)
+ * or under `info` (gridOrder1); -1 means Alza served the anonymous visitor. */
+function isAnonymousEnvelope(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const top = value as Record<string, unknown>;
+  if (top.user_id === -1) return true;
+  const info = top.info;
+  return Boolean(info && typeof info === "object" && (info as Record<string, unknown>).user_id === -1);
+}
+
+const HTML_BODY = /^\s*(<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]|<script[\s>])/i;
+
+/** Error for a non-2xx answer. Never embeds a raw HTML page or the query string
+ * (which carries the visitor id); sign-in and user_id problems are UserErrors. */
+export function apiHttpFailure(method: string, url: string, status: number, value: unknown): Error {
+  const target = displayTarget(url);
+  if (typeof value === "string" && HTML_BODY.test(value)) {
+    const challenge = status === 403 || status === 429 || status === 503 || /cloudflare|just a moment|cf-chl|cf_chl/i.test(value);
+    return new Error(
+      `Alza API ${method} ${target} failed with HTTP ${status}: ` +
+        (challenge
+          ? "Cloudflare bot challenge (HTML block page). Try another egress (ALZA_PROXY_URL) or retry later."
+          : "the server answered with an HTML error page."),
+    );
+  }
+  if (status === 401) {
+    return new UserError(`Alza rejected the request to ${target} (HTTP 401): you are not signed in or the token expired. Sign in with \`auth_start\` → \`auth_exchange\` (check \`account_status\`).`);
+  }
+  if (status === 403 && /\/api\/users\/\d+/.test(url)) {
+    return new UserError(`Alza refused ${target} (HTTP 403): \`user_id\` must equal the signed-in account's own id (\`profile.user_id\`).`);
+  }
+  return new Error(`Alza API ${method} ${target} failed with HTTP ${status}: ${summarize(value)}`);
+}
+
 function summarize(value: unknown): string {
   if (typeof value === "string") return value.replace(/\s+/g, " ").slice(0, 300);
   try { return JSON.stringify(value).slice(0, 500); } catch { return "unserializable response"; }
@@ -981,19 +1318,4 @@ function summarize(value: unknown): string {
 
 function base64Url(value: Buffer): string {
   return value.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-/** `exp` claim of a JWT in ms since epoch. No signature check: used only to schedule
- * refreshes and report status, never to trust identity. */
-export function jwtExpiryMs(token: string | undefined): number | undefined {
-  if (!token) return undefined;
-  const parts = token.split(".");
-  const payload = parts[1];
-  if (parts.length !== 3 || !payload) return undefined;
-  try {
-    const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as { exp?: unknown };
-    return typeof claims.exp === "number" && Number.isFinite(claims.exp) ? claims.exp * 1000 : undefined;
-  } catch {
-    return undefined;
-  }
 }

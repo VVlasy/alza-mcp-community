@@ -66,27 +66,39 @@ export const PREPARE_MUTATION = z
     action: z.string(),
     /** Single-use token; pass as confirmation_token on the matching tool. */
     confirmationToken: z.string(),
+    /** When the token stops being accepted (ISO 8601; 5 minutes after issue). */
+    expiresAt: z.string(),
+    /** Whether the token is bound to the prepared payload (always true via the tool). */
+    payloadBound: z.boolean(),
   })
   .passthrough();
 
 /** `account_status` result — local process state, no network call. */
 export const ACCOUNT_STATUS = z
   .object({
-    /** A non-expired mobile API access token is loaded in this process. */
+    /** Whether a mobile API access token is loaded in this process. */
     authenticated: z.boolean(),
     /** Alza visitor id (empty when unauthenticated). */
     visitorId: z.string(),
     /** Mobile API base URL in use. */
     apiBaseUrl: z.string(),
-    /** Any access token is loaded, expired or not. */
-    tokenLoaded: z.boolean(),
-    /** Access-token `exp` as ISO 8601, when the token is a JWT. */
-    tokenExpiresAt: z.string().optional(),
-    tokenExpired: z.boolean().optional(),
-    /** A refresh token is loaded. */
-    canRefresh: z.boolean(),
-    /** Why the last token refresh failed. */
-    lastRefreshError: z.string().optional(),
+    /** Access-token expiry (ISO 8601), when known from the JWT `exp` or the token store. */
+    expiresAt: z.string().optional(),
+    /** True when the access token is expired (or within 60 s of it); the next account call refreshes it first. */
+    expired: z.boolean().optional(),
+    /** The catalog's saved alza.cz web sign-in (`--login`), separate from the mobile API token. */
+    webSession: z
+      .object({
+        state: z.enum(["disabled", "absent", "unreadable", "unknown", "signed_in", "signed_out"]),
+        priceScope: z.enum(["account", "public", "unknown"]),
+        savedAt: z.string().optional(),
+        checkedAt: z.string().optional(),
+        checkError: z.string().optional(),
+        loginCommand: z.string().optional(),
+        note: z.string().optional(),
+      })
+      .passthrough()
+      .optional(),
   })
   .passthrough();
 
@@ -200,7 +212,63 @@ export const WEB_PICKUP_PLACES = z
   })
   .passthrough();
 
+/** `watchdog_list` result (B9a, 2026-10-06) — normalised, no account email. */
+export const WATCHDOG_LIST = z
+  .object({
+    count: z.number(),
+    has_more: z.boolean(),
+    empty_message: z.union([z.string(), z.null()]),
+    items: z.array(
+      z
+        .object({
+          watchdog_id: z.union([z.string(), z.null()]),
+          commodity_id: z.union([z.number(), z.null()]),
+          name: z.union([z.string(), z.null()]),
+          url: z.union([z.string(), z.null()]),
+          current_price: z.union([z.number(), z.null()]),
+          availability: z.union([z.string(), z.null()]),
+          is_tracking_stock: z.union([z.boolean(), z.null()]),
+          max_price: z.union([z.number(), z.null()]),
+        })
+        .passthrough(),
+    ),
+  })
+  .passthrough()
+  .describe("The account's Alza watchdogs (price-drop / back-in-stock alerts).");
+
+/** `watchdog_set` result (B9, 2026-10-06). */
+export const WATCHDOG_SET = z
+  .object({
+    created: z.boolean(),
+    watchdog_id: z.union([z.string(), z.null()]),
+    commodity_id: z.number(),
+    is_tracking_stock: z.boolean(),
+    max_price: z.union([z.number(), z.null()]),
+    created_at: z.union([z.string(), z.null()]),
+    notification: z.string(),
+  })
+  .passthrough();
+
+/** `watchdog_delete` result (B9b, 2026-10-06). */
+export const WATCHDOG_DELETE = z
+  .object({
+    deleted: z.boolean(),
+    watchdog_id: z.string(),
+    commodity_id: z.number().optional(),
+  })
+  .passthrough();
+
 /* ---------------- Catalog domain shapes ---------------- */
+
+/**
+ * Added to every catalog-priced result while a `--login` web session is in use
+ * (see `withPriceScope` in server.ts); absent for an anonymous catalog.
+ */
+const PRICE_SCOPE_FIELDS = {
+  signedIn: z.boolean().optional().describe("Whether Alza served the catalog pages signed in with the saved --login session (absent without one)."),
+  priceScope: z.enum(["account", "public"]).optional().describe("\"account\": prices are the signed-in account's own; \"public\": the saved sign-in expired, prices are public."),
+  loginCommand: z.string().optional().describe("Set when the saved sign-in expired: the command the user runs to sign in again."),
+};
 
 const PRODUCT_PARAM = z
   .object({ name: z.string(), value: z.string() })
@@ -215,8 +283,17 @@ const PRODUCT = z
     image: z.string().optional(),
     price: z.number().optional(),
     originalPrice: z.number().optional(),
+    publicPrice: z.number().optional(),
+    priceNow: z.number().optional(),
+    promoCode: z.string().optional(),
+    promoPercent: z.number().optional(),
+    alzaPlusPrice: z.number().optional(),
+    condition: z.enum(["opened", "used"]).optional(),
+    newPrice: z.number().optional(),
     currency: z.string(),
     availability: z.string().optional(),
+    availabilityText: z.string().optional(),
+    jsonLdAvailability: z.string().optional(),
     rating: z.number().optional(),
     brand: z.string().optional(),
     category: z.string().optional(),
@@ -227,18 +304,120 @@ const PRODUCT = z
 
 export const SEARCH_PRODUCTS_OUTPUT = z
   .object({
+    ...PRICE_SCOPE_FIELDS,
     query: z.string(),
     total: z.number(),
     page: z.number(),
-    pageSize: z.number(),
+    pageSize: z.number().describe("Cards per rendered Alza result page (the real page capacity), not the requested limit."),
+    /** True when Alza renders more result pages beyond the last one scanned. */
+    hasMore: z.boolean().optional(),
+    /** The `page` value that continues after the last scanned page; present when `hasMore`. */
+    nextPage: z.number().optional(),
     products: z.array(PRODUCT),
     /** Present when a client-side price/rating sort swept multiple pages. */
     candidatesScanned: z.number().optional(),
+    /** Slider (range) filters Alza applied, snapped to real facet steps. */
+    appliedRanges: z
+      .array(
+        z
+          .object({
+            paramId: z.number(),
+            name: z.string().optional(),
+            from: z.number().optional(),
+            to: z.number().optional(),
+            empty: z.boolean().optional(),
+            fromScreenInches: z.boolean().optional(),
+          })
+          .passthrough(),
+      )
+      .optional(),
+  })
+  .passthrough();
+
+const DEAL = PRODUCT.extend({
+  price: z.number(),
+  originalPrice: z.number().optional(),
+  savings: z.number().optional(),
+  discountPercent: z.number(),
+  priceNow: z.number(),
+  priceList: z.number(),
+  priceOriginal: z.number().nullable(),
+  promoCode: z.string().nullable(),
+  promoPercent: z.number().nullable(),
+  badge: z.string().nullable(),
+  monthlyFrom: z.number().nullable(),
+  alzaPlusPrice: z.number().nullable(),
+  nonMemberPrice: z.number().nullable(),
+  condition: z.enum(["opened", "used"]).nullable(),
+  newPrice: z.number().nullable(),
+  priceCheck: z.object({ expected: z.number(), ok: z.boolean() }).nullable(),
+  reviewCount: z.number().optional(),
+});
+
+export const GET_DEALS_OUTPUT = z
+  .object({
+    ...PRICE_SCOPE_FIELDS,
+    categoryIds: z.array(z.number()),
+    url: z.string().optional(),
+    candidatesScanned: z.number(),
+    pagesScanned: z.number(),
+    partial: z.boolean().optional(),
+    total: z.number(),
+    deals: z.array(DEAL),
+    usedOffers: z.array(DEAL).optional(),
   })
   .passthrough();
 
 export const GET_PRODUCT_OUTPUT = z
-  .object({ product: PRODUCT })
+  .object({ product: PRODUCT, ...PRICE_SCOPE_FIELDS })
+  .passthrough();
+
+export const RECOMMEND_ALTERNATIVES_OUTPUT = z
+  .object({
+    ...PRICE_SCOPE_FIELDS,
+    source: PRODUCT,
+    mode: z.enum(["cheaper", "better-specs", "same-brand"]).optional(),
+    poolSource: z.enum(["alza-alternatives", "category-search"]),
+    candidatesConsidered: z.number(),
+    alternatives: z.array(PRODUCT),
+  })
+  .passthrough();
+
+export const COMPARE_PRODUCTS_OUTPUT = z
+  .object({
+    ...PRICE_SCOPE_FIELDS,
+    products: z.array(
+      z
+        .object({
+          code: z.string(),
+          ok: z.boolean(),
+          name: z.string().optional(),
+          url: z.string().optional(),
+          error: z.string().optional(),
+          currency: z.string().optional(),
+          price: z.number().optional(),
+          originalPrice: z.number().optional(),
+          publicPrice: z.number().optional(),
+          priceNow: z.number().optional(),
+          promoCode: z.string().optional(),
+          alzaPlusPrice: z.number().optional(),
+          condition: z.enum(["opened", "used"]).optional(),
+        })
+        .passthrough(),
+    ),
+    rows: z.array(z.object({ name: z.string(), values: z.array(z.string().nullable()) }).passthrough()),
+    /** Requested codes dropped as duplicates of an earlier one. */
+    duplicatesIgnored: z.array(z.string()).optional(),
+    summary: z
+      .object({
+        status: z.enum(["generated", "unavailable", "failed"]),
+        text: z.string().optional(),
+        model: z.string().optional(),
+        reason: z.string().optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
   .passthrough();
 
 export const GET_PRODUCT_REVIEWS_OUTPUT = z
@@ -253,9 +432,27 @@ export const GET_PRODUCT_REVIEWS_OUTPUT = z
           date: z.string().optional(),
           rating: z.number().optional(),
           body: z.string().optional(),
+          pros: z.array(z.string()).optional(),
+          cons: z.array(z.string()).optional(),
+          verifiedPurchase: z.boolean().optional(),
+          variant: z.string().optional(),
+          helpfulCount: z.number().optional(),
         })
         .passthrough(),
     ),
+  })
+  .passthrough();
+
+export const AUTOCOMPLETE_OUTPUT = z
+  .object({
+    query: z.string(),
+    suggestions: z.array(z.string()),
+    categories: z.array(z.object({ id: z.number(), name: z.string(), url: z.string() }).passthrough()),
+    products: z.array(
+      z.object({ id: z.number(), code: z.string().optional(), name: z.string(), url: z.string(), image: z.string().optional() }).passthrough(),
+    ),
+    brands: z.array(z.object({ id: z.number(), name: z.string(), url: z.string() }).passthrough()),
+    articles: z.array(z.object({ name: z.string(), url: z.string() }).passthrough()),
   })
   .passthrough();
 
@@ -291,9 +488,12 @@ export const FIND_PICKUP_POINTS_OUTPUT = z
           distanceKm: z.number().optional(),
           openingHours: z.string().optional(),
           note: z.string().optional(),
+          parcelShopId: z.number().optional(),
+          deliveryId: z.number().optional(),
         })
         .passthrough(),
     ),
+    warnings: z.array(z.string()).optional(),
   })
   .passthrough();
 
@@ -308,12 +508,14 @@ export const LIST_CATEGORY_FILTERS_OUTPUT = z
           name: z.string(),
           renderType: z.string(),
           filterable: z.boolean(),
+          filterMode: z.enum(["value", "range"]).optional(),
           values: z.array(
             z
               .object({
                 valueId: z.number(),
                 description: z.string(),
                 count: z.number().optional(),
+                value: z.number().optional(),
               })
               .passthrough(),
           ),
@@ -323,16 +525,72 @@ export const LIST_CATEGORY_FILTERS_OUTPUT = z
   })
   .passthrough();
 
+/** `pc_build_check` / `pc_build_suggest` result (issue #15, 2026-10-06). */
+const SPEC_VALUE = z.object({ value: z.unknown(), source: z.string(), raw: z.string() }).passthrough();
+export const PC_BUILD_OUTPUT = z
+  .object({
+    ...PRICE_SCOPE_FIELDS,
+    parts: z.array(
+      z
+        .object({
+          role: z.string(),
+          code: z.string(),
+          name: z.string(),
+          url: z.string(),
+          price: z.number().optional(),
+          currency: z.string(),
+          availability: z.string().optional(),
+          inStock: z.boolean().nullable(),
+          /** Normalised specs, each with the Czech spec row it came from. */
+          specs: z.record(z.string(), SPEC_VALUE),
+          specsFetched: z.boolean(),
+          origin: z.enum(["fixed", "suggested"]).optional(),
+        })
+        .passthrough(),
+    ),
+    total: z.number(),
+    currency: z.string(),
+    unpriced: z.array(z.string()),
+    totalIncomplete: z.boolean().describe("true when total leaves out unpriced parts"),
+    missingRoles: z.array(z.string()).describe("Required roles (cpu, motherboard, ram, psu, case) the build lacks"),
+    verdicts: z.array(
+      z
+        .object({
+          rule: z.string(),
+          title: z.string(),
+          verdict: z.enum(["pass", "warn", "fail", "unknown", "not_applicable"]),
+          detail: z.string(),
+          values: z.record(z.string(), z.unknown()),
+        })
+        .passthrough(),
+    ),
+    overall: z.enum(["compatible", "incompatible", "needs_review", "no_conflicts_found"]),
+    powerEstimate: z.record(z.string(), z.unknown()).optional(),
+    notes: z.array(z.string()),
+    detailFetches: z.number().int(),
+    categoryPages: z.number().int(),
+    budget: z.number().optional(),
+    withinBudget: z.boolean().optional(),
+    profile: z.string().optional(),
+    allocation: z.record(z.string(), z.number()).optional(),
+  })
+  .passthrough()
+  .describe("PC build: parts with live price/stock and normalised specs, total, one verdict per compatibility rule with the values compared, power estimate, notes.");
+
 /** Map tool name → its output schema. Kept in one place so the registration
  * contract test can assert coverage per tool. */
-export const OUTPUT_SCHEMAS: Record<string, z.AnyZodObject> = {
+export const OUTPUT_SCHEMAS: Record<string, z.ZodObject> = {
   // Catalog (typed domain shapes)
   search_products: SEARCH_PRODUCTS_OUTPUT,
   get_product: GET_PRODUCT_OUTPUT,
+  compare_products: COMPARE_PRODUCTS_OUTPUT,
   get_product_reviews: GET_PRODUCT_REVIEWS_OUTPUT,
+  recommend_alternatives: RECOMMEND_ALTERNATIVES_OUTPUT,
   list_categories: LIST_CATEGORIES_OUTPUT,
+  autocomplete: AUTOCOMPLETE_OUTPUT,
   find_pickup_points: FIND_PICKUP_POINTS_OUTPUT,
   list_category_filters: LIST_CATEGORY_FILTERS_OUTPUT,
+  get_deals: GET_DEALS_OUTPUT,
   // Account (typed)
   auth_start: AUTH_START,
   prepare_mutation: PREPARE_MUTATION,
@@ -385,4 +643,11 @@ export const OUTPUT_SCHEMAS: Record<string, z.AnyZodObject> = {
   phone_change: ACCOUNT_MUTATION,
   email_change: ACCOUNT_MUTATION,
   delete_account: ACCOUNT_MUTATION,
+  // native price/stock watchdog (2026-10-06, issue #17)
+  watchdog_list: WATCHDOG_LIST,
+  watchdog_set: WATCHDOG_SET,
+  watchdog_delete: WATCHDOG_DELETE,
+  // PC builder (issue #15, 2026-10-06)
+  pc_build_check: PC_BUILD_OUTPUT,
+  pc_build_suggest: PC_BUILD_OUTPUT,
 };

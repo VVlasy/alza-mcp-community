@@ -23,8 +23,8 @@ export function createListCategoryFiltersTool(deps: ToolDeps): RegisterableTool 
             "List the brands and attribute filters (facets) Alza defines for a category, with real ids and product counts. " +
             "The attribute set differs per category (laptops have CPU/RAM facets, monitors have panel/resolution facets, …). " +
             "Pass `brands[].valueId` to `search_products` as `producer_ids` (brand filtering works in every category), and `filterable: true` groups' `param_id`/`value_id` pairs as `filters`. " +
-            "Not every filterable facet is honoured by Alza — when one isn't, `search_products` returns an error rather than unfiltered results; drop that filter and compare candidates with `get_product`'s `params` instead. " +
-            "`filterable: false` groups (sliders: size, refresh rate, weight, …) are informational only. " +
+            "Checkbox values are only honoured when Alza has an SEO landing page for that exact value (HDMI ports, for example); many others, notably panel type and resolution on monitors, are redirected to the unfiltered category (live 2026-10-07), and `filterable: true` does not predict which. When one isn't honoured, `search_products` returns an error rather than unfiltered results; drop that filter and compare candidates with `get_product`'s `params` instead. " +
+            "Slider groups (`filterMode: \"range\"` — screen size, refresh rate, brightness, weight, port counts, …) filter by `{param_id, min?, max?}` in `search_products`'s `filters`, with min/max in the facet's own units as given by `values[].value` (e.g. millimetres for a monitor diagonal, inches for a TV diagonal; live-verified 2026-10-06). `filterable: false` groups are informational only. " +
             "Call this before using `producer_ids`/`filters` — never guess ids. Read-only.",
           inputSchema,
           outputSchema: OUTPUT_SCHEMAS["list_category_filters"],

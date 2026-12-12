@@ -41,7 +41,7 @@ const outPath = resolve(evidenceDir, `eval-${today}.json`);
 
 const CANONICAL_ORDER = [
   // catalog (server.ts order)
-  "search_products", "get_product", "get_product_reviews", "find_pickup_points", "list_category_filters", "list_categories",
+  "search_products", "get_product", "compare_products", "get_product_reviews", "recommend_alternatives", "find_pickup_points", "list_category_filters", "list_categories", "get_deals", "autocomplete",
   // account.ts order
   "auth_discovery", "auth_start", "auth_exchange", "mobile_read", "prepare_mutation", "mutate_list",
   "account_status", "cart", "add_to_cart", "delivery_options", "select_pickup_point",
@@ -54,8 +54,14 @@ const CANONICAL_ORDER = [
   "change_password", "two_factor_set", "phone_change", "email_change", "delete_account",
   "review_submit", "complaint_claims", "subscription_overview", "subscription_activate",
   "subscription_update_installment", "upload_attachment", "web_place_order", "cancel_order",
-  // toolsets.ts meta-tools (registered last, after every domain tool)
+  // watchdog.ts order
+  "watchdog_list", "watchdog_set", "watchdog_delete",
+  // pc-builder.ts (issue #15)
+  "pc_build_check", "pc_build_suggest",
+  // toolsets.ts meta-tools (registered after every domain tool)
   "list_toolsets", "set_toolset",
+  // report-issue.ts (registered after the toolsets, always available)
+  "report_issue",
 ];
 
 type NamedTool = Tool & { outputSchema?: Record<string, unknown> };
@@ -136,19 +142,19 @@ async function run(): Promise<void> {
 
   scenarios.push(await scenario("registration-surface", false, async (c) => {
     const tools = session.tools;
-    check(c, "tool count is 56 (54 domain tools + list_toolsets + set_toolset)", tools.length === 56, String(tools.length));
+    check(c, "tool count is 66 (63 domain tools + list_toolsets + set_toolset + report_issue)", tools.length === 66, String(tools.length));
     check(c, "registration order is deterministic", JSON.stringify(tools.map((t) => t.name)) === JSON.stringify(CANONICAL_ORDER), JSON.stringify(tools.map((t) => t.name)));
     const missing = tools.filter((t) => !t.title || !t.description || t.description.length < 40);
     check(c, "every tool has a ≥40-char description and a title", missing.length === 0, missing.map((t) => t.name).join(","));
     const noOut = tools.filter((t) => !t.outputSchema || (t.outputSchema as Record<string, unknown>).type !== "object");
     check(c, "every tool publishes an object outputSchema", noOut.length === 0, noOut.map((t) => t.name).join(","));
-    check(c, "outputSchema map covers all 54 domain-tool names", Object.keys(OUTPUT_SCHEMAS).length === 54, String(Object.keys(OUTPUT_SCHEMAS).length));
+    check(c, "outputSchema map covers all 63 domain-tool names", Object.keys(OUTPUT_SCHEMAS).length === 63, String(Object.keys(OUTPUT_SCHEMAS).length));
     const readOnly = tools.filter((t) => t.annotations?.readOnlyHint === true).map((t) => t.name);
     const destructive = tools.filter((t) => t.annotations?.destructiveHint === true).map((t) => t.name);
     const mutating = tools.filter((t) => t.annotations?.readOnlyHint === false).map((t) => t.name);
-    check(c, "readOnlyHint true on exactly 31", readOnly.length === 31, String(readOnly.length));
+    check(c, "readOnlyHint true on exactly 39", readOnly.length === 39, String(readOnly.length));
     check(c, "destructiveHint true on exactly 10", destructive.length === 10, String(destructive.length));
-    check(c, "readOnlyHint false (mutating) on exactly 25", mutating.length === 25, String(mutating.length));
+    check(c, "readOnlyHint false (mutating) on exactly 27", mutating.length === 27, String(mutating.length));
   }));
 
   scenarios.push(await scenario("catalog-read", true, async (c) => {
@@ -158,7 +164,7 @@ async function run(): Promise<void> {
     check(c, "structuredContent present", Boolean(sc), "no structuredContent");
     if (!sc) return;
     check(c, "query echoed", sc.query === "notebook", String(sc.query));
-    check(c, "pageSize respected (≤5)", sc.pageSize <= 5, String(sc.pageSize));
+    check(c, "limit respected (≤5 products)", sc.products.length <= 5, String(sc.products.length));
     const text = ((call1.content as { type: string; text: string }[])[0] ?? {}).text ?? "";
     const first = sc.products[0];
     if (!first) {
@@ -221,11 +227,18 @@ async function run(): Promise<void> {
       check(c, "authenticated user_data err 0 or object", Boolean(sc2), JSON.stringify(sc2).slice(0, 80));
     } else {
       const text = ((call2.content as { type: string; text: string }[])[0] ?? {}).text ?? "";
-      check(c, "unauthenticated user_data surfaces as an error result", Boolean(call2.isError) === true, String(call2.isError));
-      // Unauthenticated mobile-API reads are IP-blocked upstream (HTTP 403 with
-      // an HTML body, observed 2026-09-13); the tool must surface that as an
-      // actionable error result naming the failing endpoint/HTTP status.
-      check(c, "unauthenticated user_data surfaces as an error result naming HTTP", /HTTP \d+/.test(text) && text.length > 0 && !text.includes("at "), text.slice(0, 160));
+      const sc2 = (call2.structuredContent ?? {}) as { user_id?: unknown };
+      // Two upstream behaviours are both acceptable, as long as the agent can tell it
+      // is not signed in: an IP-blocked read (HTTP 403 with an HTML body, observed
+      // 2026-09-13) surfaces as an error result naming the HTTP status; an anonymous
+      // read (HTTP 200, user_id -1, observed 2026-10-07 via the sidecar) carries the
+      // "Not signed in" note.
+      if (call2.isError) {
+        check(c, "unauthenticated user_data error names the HTTP status", /HTTP \d+/.test(text) && !text.includes("at "), text.slice(0, 160));
+      } else {
+        check(c, "unauthenticated user_data returns the anonymous account (user_id -1)", sc2.user_id === -1, String(sc2.user_id));
+        check(c, "anonymous user_data text says it is not signed in", text.startsWith("Not signed in"), text.slice(0, 160));
+      }
     }
   }));
 
@@ -239,7 +252,7 @@ async function run(): Promise<void> {
   const failed = scenarios.filter((s) => s.status === "failed");
   const evidence = {
     generatedAt: new Date().toISOString(),
-    package: "alza-mcp",
+    package: "alza-mcp-community",
     serverVersion: pkg.version as string,
     protocolVersion: session.protocolVersion,
     transport: "in-memory",

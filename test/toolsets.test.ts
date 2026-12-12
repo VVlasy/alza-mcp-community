@@ -16,7 +16,7 @@ async function clientAndServer() {
 }
 
 describe("progressive tool disclosure (toolsets)", () => {
-  it("every one of the 54 domain tools is assigned to exactly one toolset", () => {
+  it("every one of the 63 domain tools is assigned to exactly one toolset", () => {
     const seen = new Map<string, string>();
     for (const def of TOOLSET_DEFS) {
       for (const name of def.tools) {
@@ -24,10 +24,10 @@ describe("progressive tool disclosure (toolsets)", () => {
         seen.set(name, def.id);
       }
     }
-    expect(seen.size).toBe(54);
+    expect(seen.size).toBe(63);
   });
 
-  it("exposes only the catalog + auth toolsets (10 tools) plus list_toolsets/set_toolset by default", async () => {
+  it("exposes only the catalog + auth toolsets plus list_toolsets/set_toolset/report_issue by default", async () => {
     const { client, built } = await clientAndServer();
     try {
       const res = await client.listTools();
@@ -37,6 +37,7 @@ describe("progressive tool disclosure (toolsets)", () => {
         ...TOOLSET_DEFS.find((d) => d.id === "auth")!.tools,
         "list_toolsets",
         "set_toolset",
+        "report_issue",
       ].sort();
       expect(names).toEqual(expected);
     } finally {
@@ -92,12 +93,12 @@ describe("progressive tool disclosure (toolsets)", () => {
     const { client, built } = await clientAndServer();
     try {
       await client.callTool({ name: "set_toolset", arguments: { id: "all", enabled: true } });
-      expect((await client.listTools()).tools).toHaveLength(56);
+      expect((await client.listTools()).tools).toHaveLength(66);
 
       await client.callTool({ name: "set_toolset", arguments: { id: "all", enabled: false } });
       const names = (await client.listTools()).tools.map((t) => t.name).sort();
-      // list_toolsets/set_toolset are registered outside any toolset, so "all" doesn't touch them.
-      expect(names).toEqual(["list_toolsets", "set_toolset"]);
+      // list_toolsets/set_toolset/report_issue are registered outside any toolset, so "all" doesn't touch them.
+      expect(names).toEqual(["list_toolsets", "report_issue", "set_toolset"]);
     } finally {
       await client.close();
       await built.close();
@@ -115,6 +116,56 @@ describe("progressive tool disclosure (toolsets)", () => {
     } finally {
       await client.close();
       await built.close();
+    }
+  });
+});
+
+describe("ALZA_TOOLSETS: toolsets visible from the first tools/list (clients that ignore list_changed)", () => {
+  it("parses comma/space-separated ids, `all`, and rejects unknown ids", async () => {
+    const { parseToolsetsEnv } = await import("../src/tools/toolsets.js");
+    expect(parseToolsetsEnv(undefined)).toEqual([]);
+    expect(parseToolsetsEnv("")).toEqual([]);
+    expect(parseToolsetsEnv("basket_and_checkout, orders_and_payments basket_and_checkout")).toEqual(["basket_and_checkout", "orders_and_payments"]);
+    expect(parseToolsetsEnv("all")).toEqual(TOOLSET_DEFS.map((d) => d.id));
+    expect(() => parseToolsetsEnv("basket")).toThrow(/ALZA_TOOLSETS: unknown toolset "basket"/);
+  });
+
+  it("enables the requested toolsets at startup on top of the defaults", async () => {
+    const built = buildServer({ enabledToolsets: ["basket_and_checkout"] });
+    const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "toolsets-test", version: "0" });
+    await built.server.connect(serverTransport);
+    await client.connect(clientTransport);
+    try {
+      const names = (await client.listTools()).tools.map((t) => t.name);
+      expect(names).toContain("add_to_cart");
+      expect(names).toContain("search_products");
+      expect(names).not.toContain("order_archive");
+    } finally {
+      await client.close();
+      await built.close();
+    }
+  });
+
+  it("reads ALZA_TOOLSETS when no option is passed and skips locked toolsets", async () => {
+    process.env.ALZA_TOOLSETS = "all";
+    try {
+      const built = buildServer({ lockedToolsets: { basket_and_checkout: "test lock" } });
+      const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "toolsets-test", version: "0" });
+      await built.server.connect(serverTransport);
+      await client.connect(clientTransport);
+      try {
+        const names = (await client.listTools()).tools.map((t) => t.name);
+        expect(names).toContain("order_archive");
+        expect(names).toContain("pc_build_check");
+        expect(names).not.toContain("add_to_cart");
+      } finally {
+        await client.close();
+        await built.close();
+      }
+    } finally {
+      delete process.env.ALZA_TOOLSETS;
     }
   });
 });
