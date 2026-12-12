@@ -220,7 +220,7 @@ export class MobileApi {
   ): Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }> {
     if (!this.httpFetch) {
       assertDirectFetchAllowed("OAuth");
-      return fetch(url, init as RequestInit);
+      return this.plainOAuthFetch(url, init);
     }
     const headers: Record<string, string> = {};
     if (init.headers instanceof Headers) {
@@ -240,8 +240,46 @@ export class MobileApi {
       this.assertFallbackAllowed(init.method ?? "GET", url, err);
       if (proxyConfigured()) throw proxyBypassRefused(err);
       log.warn("mobile-api: cf transport failed for OAuth, falling back", { url, error: String(err) });
-      return fetch(url, init as RequestInit);
+      return this.plainOAuthFetch(url, init);
     }
+  }
+
+  /** Deploy patch: plain fetch to the identity server, retried from inside a real
+   * browser page on the identity origin when Cloudflare answers 403. Used where the
+   * curl_cffi sidecar is off (the cluster image runs ALZA_CF_TRANSPORT=0). A 403 from
+   * the bot wall means the request never reached the origin, so replaying the
+   * single-use token POST is safe. */
+  private async plainOAuthFetch(
+    url: string,
+    init: { method?: string; headers?: Headers | Record<string, string>; body?: string },
+  ): Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }> {
+    const plain = await fetch(url, init as RequestInit);
+    if (plain.status !== 403 || !this.browser) return plain;
+    const target = new URL(url);
+    log.info("mobile-api: identity request challenged; retrying via browser", { host: target.host, path: target.pathname });
+    const headers: Record<string, string> = {};
+    for (const [k, v] of new Headers(init.headers).entries()) {
+      // The browser owns these; an in-page fetch cannot override them.
+      if (k !== "user-agent" && k !== "cookie") headers[k] = v;
+    }
+    const payload = { url, method: init.method ?? "GET", headers, body: init.body ?? null };
+    const out = await this.browser.withPage(async (page) => {
+      await page.goto(`${target.origin}/.well-known/openid-configuration`, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      // Wait for the challenge page to hand over to the JSON document.
+      for (let i = 0; i < 12; i++) {
+        const text = await page.evaluate(() => (globalThis as unknown as { document?: { body?: { innerText?: string } } }).document?.body?.innerText ?? "");
+        if (text.trim().startsWith("{")) break;
+        await page.waitForTimeout(2_500);
+      }
+      return page.evaluate<{ status: number; text: string }, typeof payload>(
+        async ({ url: u, method, headers: h, body }) => {
+          const r = await fetch(u, { method, headers: h, body: body ?? undefined, credentials: "include" });
+          return { status: r.status, text: await r.text() };
+        },
+        payload,
+      );
+    });
+    return { ok: out.status >= 200 && out.status < 300, status: out.status, json: async () => JSON.parse(out.text) as unknown };
   }
 
   async discovery(): Promise<OidcDiscovery> {
