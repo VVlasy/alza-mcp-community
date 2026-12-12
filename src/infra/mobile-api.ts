@@ -386,11 +386,31 @@ export class MobileApi {
   }
 
   private async doRefreshAccessToken(): Promise<boolean> {
+    if (this.adoptNewerStoredTokens()) return true;
     const used = this.refreshToken;
     if (!used) return false;
     const ok = await this.redeemRefreshToken(used);
     this.failedRefreshToken = ok ? undefined : used;
     return ok;
+  }
+
+  /** Deploy patch: with one token store shared by every HTTP session, another session
+   * may already have redeemed (and, if Alza rotates them, spent) our refresh token.
+   * Before redeeming, adopt the store's tokens when they are newer than ours; if the
+   * stored access token is still fresh, no refresh is needed at all. Only applies to
+   * tokens that were loaded from the store. */
+  private adoptNewerStoredTokens(): boolean {
+    if (!this.tokenFile) return false;
+    const stored = MobileApi.readStoredTokens()?.tokens;
+    if (!stored?.refresh_token || stored.refresh_token === this.refreshToken) return false;
+    this.refreshToken = stored.refresh_token;
+    this.failedRefreshToken = undefined;
+    if (!stored.access_token) return false;
+    this.accessToken = stored.access_token;
+    this.accessTokenExpiresAt = jwtExpiryMs(stored.access_token) ?? storedExpiryMs(stored);
+    if (this.accessTokenExpired()) return false;
+    log.info("mobile-api: adopted newer tokens from the token store instead of refreshing");
+    return true;
   }
 
   private async redeemRefreshToken(refreshToken: string): Promise<boolean> {
