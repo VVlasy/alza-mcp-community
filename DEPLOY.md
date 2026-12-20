@@ -29,7 +29,7 @@ build and a Chromium smoke test on the PR; on push to `deploy` it publishes
 | `ALZA_PDF_MODE=text`: `order_document` returns extracted PDF text (`pdfText`, `pdfPages`) instead of base64 | A chat model cannot use a base64 PDF | `test/deploy-pdf-text.test.ts` |
 | Identity requests (OAuth discovery, token POST) retry through the browser on a Cloudflare 403 | The image has no curl_cffi sidecar (`ALZA_CF_TRANSPORT=0`), so upstream's OAuth path is plain fetch only | `test/deploy-identity-browser.test.ts` |
 | Sessions sharing `ALZA_TOKEN_FILE` adopt newer stored tokens before refreshing | Every HTTP session loads the store at start; after one session refreshes, the others hold a spent refresh token | `test/deploy-shared-token-store.test.ts` |
-| Playwright `~1.66.0` (upstream pins `~1.59.1`) | Matches the `mcr.microsoft.com/playwright:v1.66.0-noble` base image and the Xvfb sidecar. Upstream's pin is about a Windows postinstall bug; the image builds from the lockfile on Linux | smoke step in `image.yml` |
+| Playwright `~1.66.1` (upstream pins `~1.59.1`) | Matches the `mcr.microsoft.com/playwright:v1.66.1-noble` base image and the Xvfb sidecar. Upstream's pin is about a Windows postinstall bug; the image builds from the lockfile on Linux | smoke step in `image.yml` |
 | `Dockerfile`, `.dockerignore`, `.github/workflows/image.yml` | Cluster image | |
 
 Playwright rule: the npm `playwright` version, the Dockerfile base image and the
