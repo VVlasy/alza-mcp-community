@@ -111,6 +111,12 @@ export class MobileApi {
   private refreshing?: Promise<boolean>;
   /** Refresh token whose last refresh failed — no proactive retries with it. */
   private failedRefreshToken?: string;
+  /** Deploy patch: why the last refresh-token grant failed (cleared by a successful one). */
+  private lastRefreshFailure?: RefreshFailure;
+  /** Deploy patch: one refresh at a time per token store, across every instance in
+   * this process (HTTP sessions and the keep-alive share one store and one-time
+   * refresh tokens). */
+  private static readonly storeRefreshes = new Map<string, Promise<void>>();
   /** Token store the current tokens came from; refreshed tokens are written back here. */
   private tokenFile?: string;
   private persistQueue: Promise<void> = Promise.resolve();
@@ -127,6 +133,24 @@ export class MobileApi {
   get tokenExpiry(): { expiresAt?: string; expired?: boolean } {
     if (!this.accessToken || this.accessTokenExpiresAt === undefined) return {};
     return { expiresAt: new Date(this.accessTokenExpiresAt).toISOString(), expired: this.accessTokenExpired() };
+  }
+
+  /** Deploy patch: why the last refresh-token grant failed, if it did. */
+  get refreshFailure(): RefreshFailure | undefined {
+    return this.lastRefreshFailure;
+  }
+
+  /** Deploy patch: what the token store holds, without exposing the tokens. `refreshTokenId`
+   * is a short fingerprint, enough to tell one rotation of the refresh token from the next. */
+  static storedTokenState(): { file: string; refreshTokenId?: string; obtainedAt?: number } | undefined {
+    const loaded = MobileApi.readStoredTokens();
+    if (!loaded) return undefined;
+    const obtained = typeof loaded.tokens.obtained_at === "string" ? Date.parse(loaded.tokens.obtained_at) : NaN;
+    return {
+      file: loaded.file,
+      ...(loaded.tokens.refresh_token ? { refreshTokenId: tokenId(loaded.tokens.refresh_token) } : {}),
+      ...(Number.isFinite(obtained) ? { obtainedAt: obtained } : {}),
+    };
   }
 
   private accessTokenExpired(): boolean {
@@ -385,7 +409,25 @@ export class MobileApi {
     return this.refreshing;
   }
 
+  /** Deploy patch: refreshes of one token store run one after another, so a second
+   * instance (another HTTP session, the keep-alive) reads the store only after the
+   * first has written the rotated tokens, and adopts them instead of redeeming a
+   * refresh token that was just spent. */
   private async doRefreshAccessToken(): Promise<boolean> {
+    const file = this.tokenFile;
+    if (!file) return this.refreshOnce();
+    const previous = MobileApi.storeRefreshes.get(file) ?? Promise.resolve();
+    const run = previous.then(() => this.refreshOnce());
+    const tail = run.then(() => undefined, () => undefined);
+    MobileApi.storeRefreshes.set(file, tail);
+    try {
+      return await run;
+    } finally {
+      if (MobileApi.storeRefreshes.get(file) === tail) MobileApi.storeRefreshes.delete(file);
+    }
+  }
+
+  private async refreshOnce(): Promise<boolean> {
     if (this.adoptNewerStoredTokens()) return true;
     const used = this.refreshToken;
     if (!used) return false;
@@ -405,6 +447,7 @@ export class MobileApi {
     if (!stored?.refresh_token || stored.refresh_token === this.refreshToken) return false;
     this.refreshToken = stored.refresh_token;
     this.failedRefreshToken = undefined;
+    this.lastRefreshFailure = undefined;
     if (!stored.access_token) return false;
     this.accessToken = stored.access_token;
     this.accessTokenExpiresAt = jwtExpiryMs(stored.access_token) ?? storedExpiryMs(stored);
@@ -423,14 +466,43 @@ export class MobileApi {
       ...(MobileApi.clientSecret() ? { client_secret: MobileApi.clientSecret()! } : {}),
     });
     const res = await this.oauthFetch(tokenEndpoint, { method: "POST", headers: this.mobileHeaders({ "content-type": "application/x-www-form-urlencoded", accept: "application/json" }), body: body.toString() });
-    if (!res.ok) return false;
-    const json = await res.json() as { access_token?: string; refresh_token?: string; expires_in?: number };
-    if (!json.access_token) return false;
+    // Deploy patch: a failed refresh used to return false without a trace, so neither
+    // the log nor the tool error could tell a dead refresh token from a bot-wall 403.
+    const storedAt = this.tokenFile ? MobileApi.storedTokenState()?.obtainedAt : undefined;
+    const idleHours = storedAt === undefined ? undefined : Math.round((Date.now() - storedAt) / 360_000) / 10;
+    const json = await res.json().catch(() => undefined) as { access_token?: string; refresh_token?: string; expires_in?: number; error?: unknown; error_description?: unknown } | undefined;
+    if (!res.ok || !json?.access_token) {
+      const error = typeof json?.error === "string" ? json.error.slice(0, 80) : undefined;
+      const description = typeof json?.error_description === "string" ? json.error_description.slice(0, 200) : undefined;
+      this.lastRefreshFailure = {
+        status: res.status,
+        ...(error ? { error } : {}),
+        ...(description ? { description } : {}),
+        // Only the identity server's own verdict on the grant is final; a bot-wall
+        // 403, a 5xx or an unreadable body may pass on a later attempt.
+        final: error === "invalid_grant",
+      };
+      log.warn("mobile-api: token refresh rejected", { ...this.lastRefreshFailure, refreshTokenId: tokenId(refreshToken), ...(idleHours !== undefined ? { idleHours } : {}) });
+      return false;
+    }
+    this.lastRefreshFailure = undefined;
     this.accessToken = json.access_token;
     this.refreshToken = json.refresh_token ?? this.refreshToken;
     this.accessTokenExpiresAt = expiryFrom(json.access_token, json.expires_in);
     await this.persistTokens(json.expires_in);
+    log.info("mobile-api: access token refreshed", {
+      refreshTokenId: tokenId(refreshToken),
+      ...(json.refresh_token && json.refresh_token !== refreshToken ? { nextRefreshTokenId: tokenId(json.refresh_token) } : {}),
+      ...(idleHours !== undefined ? { idleHours } : {}),
+    });
     return true;
+  }
+
+  /** Deploy patch: " (identity server: 400 invalid_grant)" for the sign-in-again errors. */
+  private refreshFailureNote(): string {
+    const f = this.lastRefreshFailure;
+    if (!f) return "";
+    return ` (identity server answered ${f.status}${f.error ? ` ${f.error}` : ""}${f.final ? "" : "; this may be temporary, so retry once before signing in again"})`;
   }
 
   /** Refresh before sending when the loaded access token is expired or about to
@@ -483,13 +555,13 @@ export class MobileApi {
       const renewed = this.accessToken !== first.sentWith || (Boolean(this.refreshToken) && (await this.refreshAccessToken()));
       if (!isReplaySafe(method, url)) {
         throw new AuthenticationError(
-          `Alza answered ${method} ${path} as an anonymous visitor (user_id -1) although an access token is loaded; the token ${renewed ? "has now been refreshed" : "could not be refreshed"}. ` +
+          `Alza answered ${method} ${path} as an anonymous visitor (user_id -1) although an access token is loaded; the token ${renewed ? "has now been refreshed" : `could not be refreshed${this.refreshFailureNote()}`}. ` +
             "The request was NOT retried. It may have been applied to the anonymous visitor basket instead of the account — check `cart` before retrying." +
             (renewed ? "" : " Sign in again with `auth_start` → `auth_exchange`."),
         );
       }
       if (!renewed) {
-        throw new AuthenticationError(`Alza answered ${path} as an anonymous visitor (user_id -1): the loaded access token is expired or rejected and could not be refreshed. Sign in again with \`auth_start\` → \`auth_exchange\`.`);
+        throw new AuthenticationError(`Alza answered ${path} as an anonymous visitor (user_id -1): the loaded access token is expired or rejected and could not be refreshed${this.refreshFailureNote()}. Sign in again with \`auth_start\` → \`auth_exchange\`.`);
       }
       value = (await send()).value;
       if (isAnonymousEnvelope(value)) {
@@ -1255,6 +1327,23 @@ interface StoredTokens {
   expires_in?: number | null;
   /** ISO timestamp (scripts/alza-auth-*) of when the access token was issued. */
   obtained_at?: string;
+}
+
+/** Deploy patch: outcome of a refresh-token grant that did not return tokens. */
+export interface RefreshFailure {
+  /** HTTP status of the token endpoint (or of the bot wall in front of it). */
+  status: number;
+  /** OAuth `error` code, e.g. `invalid_grant`. */
+  error?: string;
+  description?: string;
+  /** True when the refresh token itself is dead (expired, revoked or already spent):
+   * only a new sign-in helps. False when a later attempt may succeed. */
+  final: boolean;
+}
+
+/** Short fingerprint of a token for logs: tells rotations apart, reveals nothing usable. */
+function tokenId(token: string): string {
+  return createHash("sha256").update(token).digest("hex").slice(0, 8);
 }
 
 /** Refresh this long before the access token's real expiry. */

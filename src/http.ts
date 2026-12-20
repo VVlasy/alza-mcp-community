@@ -4,7 +4,9 @@ import type { AddressInfo } from "node:net";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { AlzaBrowser } from "./infra/browser.js";
-import { ImpersonateTransport } from "./infra/impersonate-transport.js";
+import { ImpersonateTransport, cfFetch } from "./infra/impersonate-transport.js";
+import { MobileApi } from "./infra/mobile-api.js";
+import { startTokenKeepAlive } from "./infra/token-keepalive.js";
 import { ConfigurationError } from "./infra/errors.js";
 import { InitializeGuardTransport } from "./infra/initialize-guard.js";
 import { log } from "./infra/logger.js";
@@ -60,6 +62,9 @@ export interface HttpServerOptions {
   allowTokenFile?: boolean;
   /** Load the operator's signed-in web session into the catalog browser (ALZA_HTTP_ALLOW_WEB_SESSION=1). Default false. */
   allowWebSession?: boolean;
+  /** Deploy patch: refresh the ALZA_TOKEN_FILE sign-in in the background once the store has not
+   * been written for this many ms (ALZA_TOKEN_KEEPALIVE_MS). Requires allowTokenFile. Default off. */
+  tokenKeepAliveMs?: number;
   /** Accepted Host/Origin hostnames. Default: loopback names when bound to loopback, otherwise no check. */
   allowedHosts?: string[];
   /** Concurrent session cap. Default 50. */
@@ -225,6 +230,37 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Run
       (allowTokenFile ? " (pre-loaded from the operator's ALZA_TOKEN_FILE)." : "; sign in with `auth_start` → `auth_exchange`.")
     : "Served over Streamable HTTP: only the read-only `catalog` toolset (on by default) and `pc_builder` (enable with `set_toolset`) are available on this deployment; the auth, account, basket/checkout, order and payment toolsets are locked (see `list_toolsets`).";
 
+  // Deploy patch: sessions refresh tokens only when an account tool is called, so with
+  // no client connected the stored refresh token just ages. See token-keepalive.ts.
+  if (opts.tokenKeepAliveMs && !allowTokenFile) {
+    log.warn("http: ALZA_TOKEN_KEEPALIVE_MS ignored — it requires ALZA_HTTP_ENABLE_ACCOUNT=1 and ALZA_HTTP_ALLOW_TOKEN_FILE=1");
+  }
+  const keepAlive = allowTokenFile && opts.tokenKeepAliveMs
+    ? startTokenKeepAlive({
+        maxIdleMs: opts.tokenKeepAliveMs,
+        // Same transport chain as a session's account stack (sidecar when present,
+        // else plain fetch with the browser retry), built for one refresh and released.
+        connect: () => {
+          const browser = new AlzaBrowser({ baseUrl: opts.baseUrl, cdpUrl: opts.cdpUrl, webSessionFile: null });
+          const cfTransport = new ImpersonateTransport();
+          const api = new MobileApi({
+            baseUrl: opts.baseUrl,
+            locale: browser.locale,
+            browser,
+            httpFetch: cfTransport.available ? cfFetch(cfTransport) : undefined,
+            fetchImpl: cfTransport.available ? cfFetch(cfTransport) : undefined,
+          });
+          return {
+            api,
+            close: async () => {
+              cfTransport.close();
+              await browser.close();
+            },
+          };
+        },
+      })
+    : undefined;
+
   const sessions = new Map<string, Session>();
 
   const closeSession = async (id: string): Promise<void> => {
@@ -377,6 +413,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Run
     sessionCount: () => sessions.size,
     close: async () => {
       clearInterval(sweep);
+      keepAlive?.stop();
       await Promise.all([...sessions.keys()].map((id) => closeSession(id)));
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
@@ -429,6 +466,7 @@ export function parseCliConfig(argv: string[], env: NodeJS.ProcessEnv = process.
   const max = Number(env.ALZA_HTTP_MAX_SESSIONS);
   const requestTimeout = Number(env.ALZA_HTTP_REQUEST_TIMEOUT_MS);
   const maxConnections = Number(env.ALZA_HTTP_MAX_CONNECTIONS);
+  const keepAlive = Number(env.ALZA_TOKEN_KEEPALIVE_MS);
   return {
     transport,
     http: {
@@ -437,6 +475,7 @@ export function parseCliConfig(argv: string[], env: NodeJS.ProcessEnv = process.
       allowAccount: TRUTHY.has((env.ALZA_HTTP_ENABLE_ACCOUNT ?? "").toLowerCase()),
       allowTokenFile: TRUTHY.has((env.ALZA_HTTP_ALLOW_TOKEN_FILE ?? "").toLowerCase()),
       allowWebSession: TRUTHY.has((env.ALZA_HTTP_ALLOW_WEB_SESSION ?? "").toLowerCase()),
+      tokenKeepAliveMs: Number.isFinite(keepAlive) && keepAlive > 0 ? keepAlive : undefined,
       allowedHosts,
       maxSessions: Number.isInteger(max) && max > 0 ? max : undefined,
       sessionIdleMs: Number.isFinite(idle) && idle > 0 ? idle : undefined,
